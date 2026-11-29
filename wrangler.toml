@@ -1,0 +1,28 @@
+name = "laclarc-api"
+account_id = "7867230ae4d4bd94c4b38de6326d9dfd"
+main = "worker/index.js"
+compatibility_date = "2026-11-12"
+keep_vars = true
+# Production has no workers.dev exposure — keep it that way.
+workers_dev = false
+preview_urls = false
+
+# WASM module (wasm-bindgen output imported with source-phase import in worker/index.js)
+rules = [
+  { type = "CompiledWasm", globs = ["**/*.wasm"], fallthrough = true },
+]
+
+# Mirrors production exactly — omitting this would disable observability on deploy.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+# Production schedules: */15 = heartbeat + CJ reconcile, 0 10 = review invites.
+[triggers]
+crons = ["*/15 * * * *", "0 10 * * *"]

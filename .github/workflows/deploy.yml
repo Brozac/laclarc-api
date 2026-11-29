@@ -1,0 +1,69 @@
+name: deploy-production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: validate config & bundling
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Materialize modules (production bundle when token present, placeholders otherwise)
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -n "$CF_API_TOKEN" ]; then
+            python3 scripts/fetch_bundle.py
+          else
+            mkdir -p worker
+            printf '\0asm\x01\x00\x00\x00' > worker/69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm
+            printf 'export default { fetch() { return new Response("validate placeholder") } }\n' > worker/index.js
+            echo "CLOUDFLARE_API_TOKEN not set — placeholders for config/schema validation"
+          fi
+      - name: wrangler dry-run (no auth needed)
+        run: npx --yes wrangler@latest deploy --dry-run --outdir /tmp/laclarc-api-check
+
+  check-secret:
+    name: check deploy credentials
+    runs-on: ubuntu-latest
+    outputs:
+      has_token: ${{ steps.detect.outputs.has }}
+    steps:
+      - id: detect
+        env:
+          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -n "$CF" ]; then
+            echo "has=true" >> "$GITHUB_OUTPUT"
+            echo "CLOUDFLARE_API_TOKEN present — deploy enabled"
+          else
+            echo "has=false" >> "$GITHUB_OUTPUT"
+            echo "CLOUDFLARE_API_TOKEN missing — add it under Settings → Secrets and variables → Actions to enable deploys"
+          fi
+
+  deploy:
+    name: deploy to Cloudflare
+    needs: [validate, check-secret]
+    if: needs.check-secret.outputs.has_token == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull compiled modules from production bundle (sha-pinned, transitional until src/ lands)
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: python3 scripts/fetch_bundle.py
+      - name: wrangler deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          command: deploy
