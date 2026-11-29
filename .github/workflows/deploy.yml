@@ -31,7 +31,7 @@ jobs:
             echo "CLOUDFLARE_API_TOKEN not set — placeholders for config/schema validation"
           fi
       - name: wrangler dry-run (no auth needed)
-        run: npx --yes wrangler@latest deploy --dry-run --outdir /tmp/laclarc-api-check
+        run: npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check
 
   check-secret:
     name: check deploy credentials
@@ -66,4 +66,6 @@ jobs:
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          # must support `import source` (wasm source-phase import); wrangler 3.x cannot parse it
+          wranglerVersion: "4.169.1"
           command: deploy
