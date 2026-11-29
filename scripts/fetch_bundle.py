@@ -8,22 +8,31 @@ production build.
 
 Env: CF_API_TOKEN (required), CF_ACCOUNT_ID (optional override).
 Writes: worker/index.js, worker/<wasm>, worker/index.js.map (when present).
+
+Usage:
+  python3 scripts/fetch_bundle.py                 # CI / normal: verify pins, abort on drift
+  python3 scripts/fetch_bundle.py --rewrite-pins  # LOCAL ONLY: accept current production
+                                                  # as the new pins (rewrites this file)
 """
 import hashlib
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 
 WORKER = "laclarc-api"
 ACCOUNT = os.environ.get("CF_ACCOUNT_ID", "7867230ae4d4bd94c4b38de6326d9dfd")
 
 # sha256 pins — the deploy aborts if production modules drift from these hashes.
+# BEGIN PINS
 PINS = {
-    "index.js": "46c63b418fd16d0ef7ba36566307a31eeaa3303b430ea49b069cd4f71f7249f3",
-    "69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm":
+    "69ed6cff021704142ea6e24ed77ed87d552e6e81-69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm":
         "b06c2708d985b8c927603913fc87111e645f493d5183d2afdc8e68a71e6e9dbc",
+    "index.js":
+        "f4e17fed74923c459708cddf54a83eaa6e5811ec8d45d2b78704b3bca5a3d10c",
 }
+# END PINS
 # auxiliary modules carried through without a pin
 OPTIONAL = ("index.js.map",)
 
@@ -33,10 +42,8 @@ def fail(msg):
     sys.exit(1)
 
 
-def main():
-    token = os.environ.get("CF_API_TOKEN", "")
-    if not token:
-        fail("CF_API_TOKEN env var is required")
+def fetch_modules(token):
+    """Return {basename: bytes} for every module in the production bundle."""
     url = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/workers/scripts/{WORKER}"
     req = urllib.request.Request(url)
     req.add_header("Authorization", f"Bearer {token}")
@@ -44,11 +51,12 @@ def main():
         body = urllib.request.urlopen(req, timeout=60).read()
     except urllib.error.HTTPError as e:
         fail(f"fetch bundle failed: HTTP {e.code}")
+    except urllib.error.URLError as e:
+        fail(f"fetch bundle failed: {e.reason}")
     boundary = body[: body.find(b"\n")].rstrip(b"\r")
     if not boundary.startswith(b"--"):
         fail("unexpected response (not multipart) — check token permissions")
-    os.makedirs("worker", exist_ok=True)
-    found = set()
+    modules = {}
     for p in body.split(boundary)[1:]:
         if p.startswith(b"--"):
             break
@@ -65,24 +73,90 @@ def main():
         m = re.search(r'name="([^"]+)"', headers)
         if not m:
             continue
-        base = m.group(1).rsplit("/", 1)[-1]
-        if base not in PINS and base not in OPTIONAL:
+        modules[m.group(1).rsplit("/", 1)[-1]] = content
+    return modules
+
+
+def rewrite_pins(modules):
+    """Rewrite the PINS block in this file from the live production modules."""
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        fail("--rewrite-pins is local-only; refusing to run in CI")
+    pinned = {
+        n: hashlib.sha256(c).hexdigest()
+        for n, c in sorted(modules.items())
+        if n == "index.js" or n.endswith(".wasm")
+    }
+    if "index.js" not in pinned or not any(n.endswith(".wasm") for n in pinned):
+        fail(f"production bundle lacks index.js/.wasm (found: {sorted(modules)})")
+    lines = ["PINS = {"]
+    for n, h in pinned.items():
+        if len(n) + len(h) > 60:
+            lines.append(f'    "{n}":\n        "{h}",')
+        else:
+            lines.append(f'    "{n}": "{h}",')
+    lines.append("}")
+    block = "\n".join(lines)
+    path = os.path.abspath(__file__)
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    new, n = re.subn(
+        r"(# BEGIN PINS\n).*?(\n# END PINS)",
+        lambda m: m.group(1) + block + m.group(2),
+        src,
+        flags=re.S,
+    )
+    if n != 1:
+        fail("could not locate the BEGIN PINS / END PINS markers")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(new)
+    for n_, h in pinned.items():
+        print(f"pinned {n_}: {h}")
+    print("PINS updated — review `git diff`, then commit and push.")
+
+
+def main():
+    token = os.environ.get("CF_API_TOKEN", "")
+    if not token:
+        fail("CF_API_TOKEN env var is required")
+    modules = fetch_modules(token)
+
+    if "--rewrite-pins" in sys.argv[1:]:
+        rewrite_pins(modules)
+        return
+
+    drifted = []
+    for name, expected in PINS.items():
+        if name not in modules:
             continue
-        sha = hashlib.sha256(content).hexdigest()
-        if base in PINS and sha != PINS[base]:
-            fail(
-                f"production {base} sha256 changed ({sha[:16]}... != pin). "
-                "A newer build exists outside this repo — do NOT revert it. "
-                "Push the matching source (src/) or update the pin consciously."
-            )
-        with open(os.path.join("worker", base), "wb") as f:
-            f.write(content)
-        suffix = " (pin OK)" if base in PINS else " (no pin)"
-        print(f"{base}: {len(content)} bytes, sha256 {sha[:16]}...{suffix}")
-        found.add(base)
-    missing = [n for n in PINS if n not in found]
+        sha = hashlib.sha256(modules[name]).hexdigest()
+        if sha != expected:
+            drifted.append((name, sha, expected))
+    if drifted:
+        for name, sha, expected in drifted:
+            print(f"DRIFT {name}\n  production: {sha}\n  pin:        {expected}", file=sys.stderr)
+        fail(
+            "production modules changed vs pins. A newer build exists outside this repo — "
+            "do NOT revert it. Push the matching source (src/) or update the pin consciously "
+            "(locally: CF_API_TOKEN=... python3 scripts/fetch_bundle.py --rewrite-pins)."
+        )
+
+    missing = [n for n in PINS if n not in modules]
     if missing:
-        fail(f"pinned modules missing from production bundle: {', '.join(missing)}")
+        fail(
+            f"pinned modules missing from production bundle: {', '.join(missing)} "
+            f"(production has: {', '.join(sorted(modules))}). "
+            "If the wasm filename changed, run --rewrite-pins locally."
+        )
+
+    os.makedirs("worker", exist_ok=True)
+    for name, content in modules.items():
+        if name not in PINS and name not in OPTIONAL:
+            continue
+        with open(os.path.join("worker", name), "wb") as f:
+            f.write(content)
+        sha = hashlib.sha256(content).hexdigest()
+        suffix = " (pin OK)" if name in PINS else " (no pin)"
+        print(f"{name}: {len(content)} bytes, sha256 {sha[:16]}...{suffix}")
     print("bundle materialized OK")
 
 
