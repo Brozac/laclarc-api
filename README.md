@@ -27,11 +27,11 @@ laclarc-api/
 3. **deploy** — كيتنفذ غير إلا التوكن موجود: يسحب الموديولات من الإنتاج (تحقق sha256
    pin)، ومن بعد `wrangler deploy`. `concurrency` واحد باش ما يتداخلوش الديپلويات.
 
-### الخطوة الوحيدة المتبقية (مرة وحدة، 30 ثانية)
+### حالة الپايپلاين — مسلّح كامل ✓
 
-زيد السر [CLOUDFLARE_API_TOKEN](https://github.com/Brozac/laclarc-api/settings/secrets/actions)
-بالتوكن تاع Cloudflare اللي عندو صلاحية **Workers Scripts: Edit**.
-من بعد هاد الخطوة، **كل پوش على main = ديپلوى إنتاج مباشر**.
+السر `CLOUDFLARE_API_TOKEN` راهو فالـ [repo secrets](https://github.com/Brozac/laclarc-api/settings/secrets/actions):
+**كل پوش على main = تحقق بالـ pins + ديپلوى إنتاج مباشر، أوتوماتيكي 100%.**
+الديپلوى الأول الأوتوماتيكي الكامل دوز يوم 30 Nov 2026 (validate ✓ + deploy ✓) — والإنتاج سليم من بعده.
 
 ### علاش الموديولات المجمّعة ماشي مخزنة فالـ git؟
 
