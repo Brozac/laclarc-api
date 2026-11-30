@@ -18,12 +18,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Materialize modules (production bundle when token present, placeholders otherwise)
+      # Source path (issue #1): once src/ + Cargo.toml are pushed, CI builds
+      # from source automatically — no further workflow edits needed.
+      - name: Install wasm-pack (source path)
+        if: ${{ hashFiles('Cargo.toml') != '' }}
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: latest
+      - name: Build Rust -> WASM (source path)
+        if: ${{ hashFiles('Cargo.toml') != '' }}
+        run: wasm-pack build --release --target web --out-dir worker
+      - name: Materialize modules (transitional — production bundle when token present, placeholders otherwise)
+        if: ${{ hashFiles('Cargo.toml') == '' }}
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           if [ -n "$CF_API_TOKEN" ]; then
             python3 scripts/fetch_bundle.py
+            python3 scripts/patch_colors.py
           else
             mkdir -p worker
             printf '\0asm\x01\x00\x00\x00' > worker/69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm
@@ -34,8 +46,13 @@ jobs:
       # Re-bundling it would mutate it every generation (esbuild keep-names layers
       # stack: 46.7k -> 49.1k -> 50.3k -> 51.6k... and the wasm import name accumulates
       # content-hash prefixes) — pins could never be stable. --no-bundle = byte-exact.
-      - name: wrangler dry-run, no bundling (no auth needed)
-        run: npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check --no-bundle
+      - name: wrangler dry-run (no auth needed — bundled when building from src/, byte-exact otherwise)
+        run: |
+          if [ -f Cargo.toml ]; then
+            npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check
+          else
+            npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check --no-bundle
+          fi
 
   check-secret:
     name: check deploy credentials
@@ -62,15 +79,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Pull compiled modules from production bundle (sha-pinned, transitional until src/ lands)
+      # Source path (issue #1): switch is automatic once src/ + Cargo.toml land.
+      - name: Install wasm-pack (source path)
+        if: ${{ hashFiles('Cargo.toml') != '' }}
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: latest
+      - name: Build Rust -> WASM (source path)
+        if: ${{ hashFiles('Cargo.toml') != '' }}
+        run: wasm-pack build --release --target web --out-dir worker
+      # Transitional path: fetch the pinned production bundle (pre- or post-patch
+      # hashes both accepted), then apply the Serene email palette (issue #2) as
+      # byte-length-equal replacements before uploading.
+      - name: Pull compiled modules from production bundle (transitional path)
+        if: ${{ hashFiles('Cargo.toml') == '' }}
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: python3 scripts/fetch_bundle.py
+      - name: Apply Serene email palette (transitional path — issue 2)
+        if: ${{ hashFiles('Cargo.toml') == '' }}
+        run: python3 scripts/patch_colors.py
       - name: wrangler deploy
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # must support `import source` (wasm source-phase import); wrangler 3.x cannot parse it
           wranglerVersion: "4.169.1"
-          # byte-exact upload of the fetched (already-processed) bundle — keeps pins valid
-          command: deploy --no-bundle
+          # source path: bundled (esbuild resolves the wasm import). transitional path:
+          # byte-exact upload of the fetched (already-processed) bundle — keeps pins valid.
+          command: ${{ hashFiles('Cargo.toml') != '' && 'deploy' || 'deploy --no-bundle' }}

@@ -33,6 +33,17 @@ PINS = {
         "b50ef929cbe97d1198315ca365125739632a93befbb64a4a10509b22909f9f55",
 }
 # END PINS
+# Post-patch pins (issue #2): the sha256 the wasm carries AFTER
+# scripts/patch_colors.py applies the Serene email palette. Production may
+# legitimately hold pre-patch bytes (fresh fetch target) or post-patch bytes
+# (our own last deploy) — both accepted; anything else is drift and aborts.
+# Update/retire together with patch_colors.py.
+# BEGIN POST-PINS
+POST_PINS = {
+    "69ed6cff021704142ea6e24ed77ed87d552e6e81-69ed6cff021704142ea6e24ed77ed87d552e6e81-69ed6cff021704142ea6e24ed77ed87d552e6e81-69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm":
+        "fad037fbe036939d9a0c25e4231da9de6ba2dd7687de9b88205896d623f92e8c",
+}
+# END POST-PINS
 # auxiliary modules carried through without a pin
 OPTIONAL = ("index.js.map",)
 
@@ -129,15 +140,16 @@ def main():
         if name not in modules:
             continue
         sha = hashlib.sha256(modules[name]).hexdigest()
-        if sha != expected:
+        if sha != expected and sha != POST_PINS.get(name, ""):
             drifted.append((name, sha, expected))
     if drifted:
         for name, sha, expected in drifted:
-            print(f"DRIFT {name}\n  production: {sha}\n  pin:        {expected}", file=sys.stderr)
+            print(f"DRIFT {name}\n  production: {sha}\n  pin:        {expected} (or post-patch {POST_PINS.get(name, 'n/a')})", file=sys.stderr)
         fail(
-            "production modules changed vs pins. A newer build exists outside this repo — "
-            "do NOT revert it. Push the matching source (src/) or update the pin consciously "
-            "(locally: CF_API_TOKEN=... python3 scripts/fetch_bundle.py --rewrite-pins)."
+            "production modules changed vs pins (pre-patch or post-patch). A newer build "
+            "exists outside this repo — do NOT revert it. Push the matching source (src/) "
+            "or update the pins consciously (locally: CF_API_TOKEN=... python3 scripts/"
+            "fetch_bundle.py --rewrite-pins), then update/retire patch_colors.py."
         )
 
     missing = [n for n in PINS if n not in modules]
