@@ -30,8 +30,12 @@ jobs:
             printf 'export default { fetch() { return new Response("validate placeholder") } }\n' > worker/index.js
             echo "CLOUDFLARE_API_TOKEN not set — placeholders for config/schema validation"
           fi
-      - name: wrangler dry-run (no auth needed)
-        run: npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check
+      # --no-bundle: the fetched bundle is ALREADY wrangler-processed (it IS production).
+      # Re-bundling it would mutate it every generation (esbuild keep-names layers
+      # stack: 46.7k -> 49.1k -> 50.3k -> 51.6k... and the wasm import name accumulates
+      # content-hash prefixes) — pins could never be stable. --no-bundle = byte-exact.
+      - name: wrangler dry-run, no bundling (no auth needed)
+        run: npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check --no-bundle
 
   check-secret:
     name: check deploy credentials
@@ -68,4 +72,5 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # must support `import source` (wasm source-phase import); wrangler 3.x cannot parse it
           wranglerVersion: "4.169.1"
-          command: deploy
+          # byte-exact upload of the fetched (already-processed) bundle — keeps pins valid
+          command: deploy --no-bundle
