@@ -40,8 +40,8 @@ Rust راه على الـ PC. الـ CI كيسحب الموديولات الحي
 
 | ملف | الحجم | sha256 (pin) |
 |---|---|---|
-| `index.js` | 46,670 B | `f4e17fed74923c459708cddf54a83eaa6e5811ec8d45d2b78704b3bca5a3d10c` |
-| `69ed6cff…-index_bg.wasm` | 1,223,128 B | `b06c2708d985b8c927603913fc87111e645f493d5183d2afdc8e68a71e6e9dbc` |
+| `index.js` | 49,055 B | `fc75d4b3f53b05aef79e5ca268fca853e075f4994565c6695c34b16fc64cfd20` |
+| `69ed6cff…(×3)-index_bg.wasm` | 1,223,128 B | `b06c2708d985b8c927603913fc87111e645f493d5183d2afdc8e68a71e6e9dbc` |
 
 إلا تبدل شي موديول فالإنتاج من برا (مثلاً ديپلوى من الـ PC)، الديپلوى هنا **كيتوقف
 بخطأ واضح** بدل ما يرجّع نسخة قديمة بصمت. كي تجيب `src/` (شوف [#1](https://github.com/Brozac/laclarc-api/issues/1))

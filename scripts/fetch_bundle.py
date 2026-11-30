@@ -27,10 +27,10 @@ ACCOUNT = os.environ.get("CF_ACCOUNT_ID", "7867230ae4d4bd94c4b38de6326d9dfd")
 # sha256 pins — the deploy aborts if production modules drift from these hashes.
 # BEGIN PINS
 PINS = {
-    "69ed6cff021704142ea6e24ed77ed87d552e6e81-69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm":
+    "69ed6cff021704142ea6e24ed77ed87d552e6e81-69ed6cff021704142ea6e24ed77ed87d552e6e81-69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm":
         "b06c2708d985b8c927603913fc87111e645f493d5183d2afdc8e68a71e6e9dbc",
     "index.js":
-        "f4e17fed74923c459708cddf54a83eaa6e5811ec8d45d2b78704b3bca5a3d10c",
+        "fc75d4b3f53b05aef79e5ca268fca853e075f4994565c6695c34b16fc64cfd20",
 }
 # END PINS
 # auxiliary modules carried through without a pin
