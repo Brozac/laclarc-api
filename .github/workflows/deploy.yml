@@ -18,41 +18,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Source path (issue #1): once src/ + Cargo.toml are pushed, CI builds
-      # from source automatically — no further workflow edits needed.
-      - name: Install wasm-pack (source path)
-        if: ${{ hashFiles('Cargo.toml') != '' }}
-        uses: jetli/wasm-pack-action@v0.4.0
+      # Source path (issue #1): the modules are built by worker-build (official
+      # workers-rs tool). It emits the WorkerEntrypoint glue + source-phase wasm
+      # import that wrangler 4.169.1 bundles. wasm-pack's web-target glue is NOT
+      # deployable as-is (async init, wasm never enters the bundle).
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          version: latest
-      - name: Build Rust -> WASM (source path)
-        if: ${{ hashFiles('Cargo.toml') != '' }}
-        run: wasm-pack build --release --target web --out-dir worker
-      - name: Materialize modules (transitional — production bundle when token present, placeholders otherwise)
-        if: ${{ hashFiles('Cargo.toml') == '' }}
-        env:
-          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          targets: wasm32-unknown-unknown
+      - name: Build Rust -> WASM
         run: |
-          if [ -n "$CF_API_TOKEN" ]; then
-            python3 scripts/fetch_bundle.py
-            python3 scripts/patch_colors.py
-          else
-            mkdir -p worker
-            printf '\0asm\x01\x00\x00\x00' > worker/69ed6cff021704142ea6e24ed77ed87d552e6e81-index_bg.wasm
-            printf 'export default { fetch() { return new Response("validate placeholder") } }\n' > worker/index.js
-            echo "CLOUDFLARE_API_TOKEN not set — placeholders for config/schema validation"
-          fi
-      # --no-bundle: the fetched bundle is ALREADY wrangler-processed (it IS production).
-      # Re-bundling it would mutate it every generation (esbuild keep-names layers
-      # stack: 46.7k -> 49.1k -> 50.3k -> 51.6k... and the wasm import name accumulates
-      # content-hash prefixes) — pins could never be stable. --no-bundle = byte-exact.
-      - name: wrangler dry-run (no auth needed — bundled when building from src/, byte-exact otherwise)
-        run: |
-          if [ -f Cargo.toml ]; then
-            npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check
-          else
-            npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check --no-bundle
-          fi
+          cargo install worker-build --version 0.9.0 --locked
+          worker-build --release --out-dir worker
+      - name: wrangler dry-run (bundled — resolves the wasm source-phase import)
+        run: npx --yes wrangler@4.169.1 deploy --dry-run --outdir /tmp/laclarc-api-check
 
   check-secret:
     name: check deploy credentials
@@ -79,32 +58,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Source path (issue #1): switch is automatic once src/ + Cargo.toml land.
-      - name: Install wasm-pack (source path)
-        if: ${{ hashFiles('Cargo.toml') != '' }}
-        uses: jetli/wasm-pack-action@v0.4.0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          version: latest
-      - name: Build Rust -> WASM (source path)
-        if: ${{ hashFiles('Cargo.toml') != '' }}
-        run: wasm-pack build --release --target web --out-dir worker
-      # Transitional path: fetch the pinned production bundle (pre- or post-patch
-      # hashes both accepted), then apply the Serene email palette (issue #2) as
-      # byte-length-equal replacements before uploading.
-      - name: Pull compiled modules from production bundle (transitional path)
-        if: ${{ hashFiles('Cargo.toml') == '' }}
-        env:
-          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: python3 scripts/fetch_bundle.py
-      - name: Apply Serene email palette (transitional path — issue 2)
-        if: ${{ hashFiles('Cargo.toml') == '' }}
-        run: python3 scripts/patch_colors.py
-      - name: wrangler deploy
+          targets: wasm32-unknown-unknown
+      - name: Build Rust -> WASM
+        run: |
+          cargo install worker-build --version 0.9.0 --locked
+          worker-build --release --out-dir worker
+      - name: wrangler deploy (bundled)
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # must support `import source` (wasm source-phase import); wrangler 3.x cannot parse it
           wranglerVersion: "4.169.1"
-          # source path: bundled (esbuild resolves the wasm import). transitional path:
-          # byte-exact upload of the fetched (already-processed) bundle — keeps pins valid.
-          command: ${{ hashFiles('Cargo.toml') != '' && 'deploy' || 'deploy --no-bundle' }}
+          command: deploy
