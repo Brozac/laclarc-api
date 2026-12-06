@@ -1,10 +1,16 @@
 //! CJ webhook receiver — `POST /api/cj-webhook`.
 //!
 //! Guard rails in production order: rate limit (`user-agent` +
-//! `cf-connecting-ip`) → secret configured → signature → spoof probe →
-//! topic dispatch (ORDER / logistics / makeup / stock). Every rejection label
-//! is a verbatim constant (`WEBHOOK_SIGN_REJECTED`, `WEBHOOK_SPOOF_REJECTED`,
-//! `WEBHOOK_RATE_DROPPED`, `WEBHOOK_UNHANDLED`, …).
+//! `cf-connecting-ip`) → secret configured → signature → heartbeat pulse →
+//! spoof probe → topic dispatch (ORDER / logistics / makeup / stock). Every
+//! rejection label is a verbatim constant (`WEBHOOK_SIGN_REJECTED`,
+//! `WEBHOOK_SPOOF_REJECTED`, `WEBHOOK_RATE_DROPPED`, `WEBHOOK_UNHANDLED`, …).
+//!
+//! Order state lives in the `orders` table now: lookups go through
+//! `webhook_find_order` (STORE-n id / cj id / tracking) and mutations through
+//! the forward-only `webhook_mutate` machine — the old `purch_*` KV records
+//! were a phantom pool nobody wrote since the Supabase death (2026-12-07
+//! repair; the phasec-db validator implements exactly these actions).
 
 use serde_json::{json, Value};
 use worker::*;
@@ -112,11 +118,18 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
         "raw": raw.chars().take(400).collect::<String>(),
     })).await;
 
-    // 3) keep a raw copy on the bridge (forensics)
+    // 3) bridge: pulse the heartbeat row + keep a raw copy (forensics)
     let bridge = match bridge::Bridge::from_env(env) {
         Ok(b) => b,
         Err(e) => return config::json_error(502, &e.to_string()),
     };
+    let topic_hint = payload
+        .get("messageType")
+        .or_else(|| payload.get("topic"))
+        .and_then(Value::as_str)
+        .unwrap_or("WEBHOOK")
+        .to_string();
+    let _ = bridge.heartbeat_put(&topic_hint).await;
     let _ = bridge.put(&format!("{}/{}", keys::CATALOG, crate::config::now_secs() as u64), &json!({ "raw": payload })).await;
 
     // 4) topic dispatch — params carry the CJ payload, messageType the topic
@@ -144,6 +157,68 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
     Ok(Response::ok("OK")?)
 }
 
+// ── shared lookups ───────────────────────────────────────────────────────────
+/// Resolve the local order for a webhook payload: `STORE-n` order numbers map
+/// to the numeric order id; anything else is tried as a CJ order number.
+/// Returns the `webhook_find_order` row (`code:'ok'`) or drops with a warn.
+async fn find_order_or_drop(
+    env: &Env,
+    bridge: &bridge::Bridge,
+    order_ref: &str,
+    cj_order: &str,
+    topic: &str,
+) -> Option<Value> {
+    let store_id = crate::extract_cj_number::extract_store_number(order_ref);
+    let found = match bridge.find_order(store_id, cj_order, "").await {
+        Ok(r) => r,
+        Err(e) => {
+            crate::events::warn(env, ev::WEBHOOK_BRIDGE_FAILED, &format!("find_order failed: {e}"), json!({ "orderNumber": order_ref, "topic": topic })).await;
+            return None;
+        }
+    };
+    let ok = found.get("code").and_then(Value::as_str) == Some("ok");
+    let order_id = found.get("orderId").and_then(Value::as_i64).unwrap_or(0);
+    if !ok || order_id <= 0 {
+        crate::events::warn(env, ev::WEBHOOK_ORDER_DROPPED, "no local order for webhook", json!({ "orderNumber": order_ref, "cjOrderId": cj_order, "topic": topic, "via": "webhook" })).await;
+        return None;
+    }
+    Some(found)
+}
+
+/// `(customer_email, first_name)` from capi_context with production fallbacks.
+fn identity_from_ctx(ctx: &Option<Value>) -> (String, String) {
+    let email = ctx
+        .as_ref()
+        .and_then(|c| c.get("customer_email"))
+        .and_then(Value::as_str)
+        .unwrap_or(crate::email::DEFAULT_FROM)
+        .to_string();
+    let name = ctx
+        .as_ref()
+        .and_then(|c| c.get("customer_name"))
+        .and_then(Value::as_str)
+        .and_then(|n| n.split_whitespace().next())
+        .unwrap_or("Valued Customer")
+        .to_string();
+    (email, name)
+}
+
+/// CAPI `content_ids` identity: `vid` first, numeric `id` next, from items[0].
+fn content_id_from_ctx(ctx: &Option<Value>) -> String {
+    ctx.as_ref()
+        .and_then(|c| c.get("items"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|first| {
+            first
+                .get("vid")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| first.get("id").map(|v| v.to_string()))
+        })
+        .unwrap_or_default()
+}
+
 // ── ORDER topic ──────────────────────────────────────────────────────────────
 async fn handle_order(env: &Env, bridge: &bridge::Bridge, params: &Value, message_id: &str) -> Result<bool> {
     let order_num = params
@@ -165,22 +240,18 @@ async fn handle_order(env: &Env, bridge: &bridge::Bridge, params: &Value, messag
         .unwrap_or_default()
         .to_string();
 
-    // find the local order record (webhook_find_order)
-    let record = match bridge.get(&format!("{}/{}", keys::PURCH_PREFIX, order_num)).await {
-        Ok(Some(v)) => Some(v),
-        _ => None,
-    };
-    let Some(record) = record else {
-        crate::events::warn(env, ev::WEBHOOK_ORDER_DROPPED, "no local order for webhook", json!({ "orderNumber": order_num, "cjOrderId": cj_order, "via": "webhook" })).await;
+    // find the local order (webhook_find_order — orders table)
+    let Some(found) = find_order_or_drop(env, bridge, &order_num, &cj_order, "order").await else {
         return Ok(false);
     };
+    let order_id = found.get("orderId").and_then(Value::as_i64).unwrap_or(0);
 
     // anti-spoof: the claimed CJ order must exist and be alive
     if !cj_order.is_empty() {
         match crate::cj_probe::probe_target(env, bridge, &cj_order).await {
             Ok(true) => {}
             Ok(false) => {
-                crate::events::critical(env, ev::WEBHOOK_SPOOF_REJECTED, &format!("probeTarget mismatch for {cj_order}"), json!({ "orderNumber": order_num, "dup": "dup-alive" })).await;
+                crate::events::critical(env, ev::WEBHOOK_SPOOF_REJECTED, &format!("probeTarget mismatch for {cj_order}"), json!({ "orderId": order_id, "dup": "dup-alive" })).await;
                 return Ok(false);
             }
             Err(e) => {
@@ -192,66 +263,55 @@ async fn handle_order(env: &Env, bridge: &bridge::Bridge, params: &Value, messag
 
     let status_lower = status.to_ascii_lowercase();
     if status_lower.contains("paid") || status_lower.contains("completed") {
-        // purchase CAPI shot (event_id = order ref for Meta/TikTok dedup)
-        fire_capi(env, bridge, &record, &order_num).await;
-        let mut updated = record.clone();
-        updated["payment_status"] = json!("paid");
-        updated["messageId"] = json!(message_id);
-        let _ = bridge.put(&format!("{}/{}", keys::PURCH_PREFIX, order_num), &updated).await;
-        crate::events::info(env, ev::WEBHOOK_MUTATE, "order marked paid", json!({ "orderNumber": order_num, "advance": true, "claimed": false })).await;
+        // purchase CAPI shot (event_id = order id for Meta/TikTok dedup)
+        fire_capi(env, bridge, order_id).await;
+        let r = bridge
+            .mutate_order(order_id, "paid", "", &cj_order, "")
+            .await
+            .unwrap_or(Value::Null);
+        crate::events::info(env, ev::WEBHOOK_MUTATE, "order marked paid", json!({ "orderId": order_id, "changed": r.get("changed"), "code": r.get("code"), "messageId": message_id, "advance": true, "claimed": false })).await;
         return Ok(true);
     }
     if crate::cj_logistics::status_is_shipped(&status) {
-        return advance_shipped(env, bridge, &record, &order_num, &cj_order, &status).await;
+        return advance_shipped(env, bridge, order_id, &cj_order, &status).await;
     }
-    crate::events::warn(env, ev::WEBHOOK_ORDER_UNKNOWN_STATUS, &status, json!({ "orderNumber": order_num, "statusRaw": status })).await;
+    crate::events::warn(env, ev::WEBHOOK_ORDER_UNKNOWN_STATUS, &status, json!({ "orderId": order_id, "statusRaw": status })).await;
     Ok(false)
 }
 
 async fn advance_shipped(
     env: &Env,
     bridge: &bridge::Bridge,
-    record: &Value,
-    order_num: &str,
+    order_id: i64,
     cj_order: &str,
     status: &str,
 ) -> Result<bool> {
-    let track = params_track(record, cj_order, env).await;
+    let track = cj_logistics_track(env, cj_order).await;
     let Some((track_number, carrier)) = track else {
-        crate::events::warn(env, ev::WEBHOOK_LOGISTIC_DROPPED, "shipped without tracking", json!({ "orderNumber": order_num })).await;
+        crate::events::warn(env, ev::WEBHOOK_LOGISTIC_DROPPED, "shipped without tracking", json!({ "orderId": order_id })).await;
         return Ok(false);
     };
 
-    let _order_id = record.get("order_id").and_then(Value::as_i64).unwrap_or(0);
-    let customer_email = record.get("customer_email").and_then(Value::as_str).unwrap_or(crate::email::DEFAULT_FROM);
-    let first_name = record
-        .get("customer_name")
-        .and_then(Value::as_str)
-        .and_then(|n| n.split_whitespace().next())
-        .unwrap_or("Valued Customer");
+    let ctx = bridge.capi_ctx(order_id).await.ok().flatten();
+    let (customer_email, first_name) = identity_from_ctx(&ctx);
+    let order_ref = crate::extract_cj_number::parent_order_number(order_id);
 
-    let (subject, html) = crate::email::shipped(first_name, order_num, &track_number);
-    match crate::email::send(env, customer_email, &subject, &html).await {
-        Ok(()) => crate::events::info(env, ev::EMAIL_CONFIRM, "shipped email sent", json!({ "orderNumber": order_num, "carrier": carrier })).await,
-        Err(e) => crate::events::warn(env, ev::EMAIL_FAILED, &e.to_string(), json!({ "orderNumber": order_num })).await,
+    let (subject, html) = crate::email::shipped(&first_name, &order_ref, &track_number);
+    match crate::email::send(env, &customer_email, &subject, &html).await {
+        Ok(()) => crate::events::info(env, ev::EMAIL_CONFIRM, "shipped email sent", json!({ "orderId": order_id, "carrier": carrier })).await,
+        Err(e) => crate::events::warn(env, ev::EMAIL_FAILED, &e.to_string(), json!({ "orderId": order_id })).await,
     }
 
-    let mut updated = record.clone();
-    updated["status"] = json!("shipped");
-    updated["tracking_number"] = json!(track_number);
-    updated["carrier"] = json!(carrier);
-    updated["via"] = json!("webhook");
-    let _ = bridge.put(&format!("{}/{}", keys::PURCH_PREFIX, order_num), &updated).await;
-    crate::events::info(env, ev::CJ_ORDER_SHIPPED, &format!("{order_num} shipped via {carrier}"), json!({ "tracking": track_number, "statusRaw": status })).await;
+    let _ = bridge.mutate_order(order_id, "tracking", &track_number, cj_order, "").await;
+    let r = bridge
+        .mutate_order(order_id, "advance", &track_number, cj_order, "shipped")
+        .await
+        .unwrap_or(Value::Null);
+    crate::events::info(env, ev::CJ_ORDER_SHIPPED, &format!("{order_ref} shipped via {carrier}"), json!({ "orderId": order_id, "tracking": track_number, "changed": r.get("changed"), "statusRaw": status, "via": "webhook" })).await;
     Ok(true)
 }
 
-async fn params_track(record: &Value, cj_order: &str, env: &Env) -> Option<(String, String)> {
-    let inline = record.get("trackNumber").and_then(Value::as_str).unwrap_or_default();
-    if !inline.is_empty() {
-        let carrier = record.get("logisticName").and_then(Value::as_str).unwrap_or("CJPacket Ordinary");
-        return Some((inline.to_string(), carrier.to_string()));
-    }
+async fn cj_logistics_track(env: &Env, cj_order: &str) -> Option<(String, String)> {
     if cj_order.is_empty() {
         return None;
     }
@@ -259,30 +319,31 @@ async fn params_track(record: &Value, cj_order: &str, env: &Env) -> Option<(Stri
     crate::cj_logistics::latest_track(&history)
 }
 
-async fn fire_capi(env: &Env, bridge: &bridge::Bridge, record: &Value, order_num: &str) {
-    let ctx = match bridge.get(&format!("{}/{}", keys::CATALOG, "capi_context")).await.ok().flatten() {
-        Some(v) => v,
-        None => {
-            crate::events::warn(env, ev::CAPI_CONTEXT, "Meta env missing context — skipped", json!({ "orderNumber": order_num })).await;
+async fn fire_capi(env: &Env, bridge: &bridge::Bridge, order_id: i64) {
+    let ctx = match bridge.capi_ctx(order_id).await {
+        Ok(Some(v)) => v,
+        _ => {
+            crate::events::warn(env, ev::CAPI_CONTEXT, "no capi context — skipped", json!({ "orderId": order_id })).await;
             return;
         }
     };
+    let content_id = content_id_from_ctx(&Some(ctx.clone()));
     let p = crate::capi::Purchase {
-        event_id: order_num,
-        value: record.get("price_at_purchase").and_then(Value::as_f64).unwrap_or(ctx.get("total_amount").and_then(Value::as_f64).unwrap_or(0.0)),
+        event_id: &order_id.to_string(),
+        value: ctx.get("total_amount").and_then(Value::as_f64).unwrap_or(0.0),
         currency: "USD",
-        content_id: record.get("product_id").and_then(Value::as_str).unwrap_or(""),
-        source_url: ctx.get("event_source_url").and_then(Value::as_str).unwrap_or("https://laclarc.com"),
-        client_ip: ctx.get("client_ip_address").and_then(Value::as_str),
-        user_agent: ctx.get("client_user_agent").and_then(Value::as_str),
-        fbp: ctx.get("fbp").and_then(Value::as_str),
-        fbc: ctx.get("fbc").and_then(Value::as_str),
-        phone: record.get("customer_phone").and_then(Value::as_str),
+        content_id: &content_id,
+        source_url: "https://laclarc.com",
+        client_ip: None,
+        user_agent: None,
+        fbp: None,
+        fbc: None,
+        phone: ctx.get("customer_phone").and_then(Value::as_str),
     };
     let ok_meta = crate::capi::meta_purchase(env, &p).await.unwrap_or(false);
     let ok_tiktok = crate::capi::tiktok_purchase(env, &p).await.unwrap_or(false);
     if !(ok_meta && ok_tiktok) {
-        crate::events::warn(env, ev::CAPI_FAILED, "CAPI purchase shot incomplete", json!({ "meta": ok_meta, "tiktok": ok_tiktok })).await;
+        crate::events::warn(env, ev::CAPI_FAILED, "CAPI purchase shot incomplete", json!({ "meta": ok_meta, "tiktok": ok_tiktok, "orderId": order_id })).await;
     }
 }
 
@@ -292,14 +353,11 @@ async fn handle_logistics(env: &Env, bridge: &bridge::Bridge, params: &Value) ->
     let current = params.get("currentTrackNumber").or_else(|| params.get("trackNumber")).and_then(Value::as_str).unwrap_or_default().to_string();
     let olds = params.get("trackNumbers").cloned().unwrap_or(json!([]));
 
-    let record = match bridge.get(&format!("{}/{}", keys::PURCH_PREFIX, order_num)).await {
-        Ok(Some(v)) => v,
-        _ => {
-            crate::events::warn(env, ev::WEBHOOK_ORDER_DROPPED, "logistic drop — no local order", json!({ "orderNumber": order_num, "topic": "logistics" })).await;
-            return Ok(false);
-        }
+    let Some(found) = find_order_or_drop(env, bridge, &order_num, &order_num, "logistics").await else {
+        return Ok(false);
     };
-    let old_track = record.get("tracking_number").and_then(Value::as_str).unwrap_or_default().to_string();
+    let order_id = found.get("orderId").and_then(Value::as_i64).unwrap_or(0);
+    let old_track = found.get("tracking_number").and_then(Value::as_str).unwrap_or_default().to_string();
     if old_track == current {
         return Ok(true);
     }
@@ -311,25 +369,29 @@ async fn handle_logistics(env: &Env, bridge: &bridge::Bridge, params: &Value) ->
     };
     let verified_new = verified.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
     if !verified_new.is_empty() && verified_new != current {
-        crate::events::critical(env, ev::WEBHOOK_TRACK_REPLACE_REJECTED, "track mismatch vs CJ history", json!({ "old": old_track, "new": current, "cjCurrent": verified_new })).await;
+        crate::events::critical(env, ev::WEBHOOK_TRACK_REPLACE_REJECTED, "track mismatch vs CJ history", json!({ "old": old_track, "new": current, "cjCurrent": verified_new, "orderId": order_id })).await;
         return Ok(false);
     }
     if verified.is_none() {
-        crate::events::warn(env, ev::WEBHOOK_TRACK_REPLACE_UNVERIFIED, "track replace unverified", json!({ "old": old_track, "new": current, "source": "webhook" })).await;
+        crate::events::warn(env, ev::WEBHOOK_TRACK_REPLACE_UNVERIFIED, "track replace unverified", json!({ "old": old_track, "new": current, "source": "webhook", "orderId": order_id })).await;
     }
 
-    let _order_id = record.get("order_id").and_then(Value::as_i64).unwrap_or(0);
-    let customer_email = record.get("customer_email").and_then(Value::as_str).unwrap_or(crate::email::DEFAULT_FROM);
-    let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("Valued Customer");
-    let (subject, html) = crate::email::tracking_changed(name, &order_num, &old_track, &current);
-    match crate::email::send(env, customer_email, &subject, &html).await {
-        Ok(()) => crate::events::info(env, ev::EMAIL_CONFIRM, "tracking change email sent", json!({ "orderNumber": order_num })).await,
-        Err(e) => crate::events::warn(env, ev::EMAIL_FAILED, &e.to_string(), json!({ "orderNumber": order_num })).await,
+    let ctx = bridge.capi_ctx(order_id).await.ok().flatten();
+    let (customer_email, name) = identity_from_ctx(&ctx);
+    let order_ref = crate::extract_cj_number::parent_order_number(order_id);
+    let (subject, html) = crate::email::tracking_changed(&name, &order_ref, &old_track, &current);
+    match crate::email::send(env, &customer_email, &subject, &html).await {
+        Ok(()) => crate::events::info(env, ev::EMAIL_CONFIRM, "tracking change email sent", json!({ "orderId": order_id })).await,
+        Err(e) => crate::events::warn(env, ev::EMAIL_FAILED, &e.to_string(), json!({ "orderId": order_id })).await,
     }
-    let mut updated = record.clone();
-    updated["tracking_number"] = json!(current);
-    let _ = bridge.put(&format!("{}/{}", keys::PURCH_PREFIX, order_num), &updated).await;
-    crate::events::info(env, ev::CJ_TRACK_REPLACED, &format!("old {old_track} → new {current}"), json!({ "orderNumber": order_num, "trackNumbers": olds, "track_replace": true })).await;
+    // track_replace: `force` — the replacement was verified against CJ history
+    // above (or explicitly unverified-warned); the validator defaults to
+    // fill-empty-only without it.
+    let r = bridge
+        .mutate_order_force(order_id, "tracking", &current, "", "")
+        .await
+        .unwrap_or(Value::Null);
+    crate::events::info(env, ev::CJ_TRACK_REPLACED, &format!("old {old_track} → new {current}"), json!({ "orderId": order_id, "changed": r.get("changed"), "trackNumbers": olds, "track_replace": true })).await;
     Ok(true)
 }
 

@@ -1,9 +1,13 @@
 //! Reconcile — the `*/15` cron's second half + the `0 10` review invites.
 //!
-//! `run` walks paid orders, reconciles CJ track history (shipped → customer
-//! email + CAPI second shot; delivered → `delivered_at`), verifies makeup
-//! bills and the wallet floor.
-//! `review_invites` picks recently-delivered customers and sends the invite.
+//! `run` walks the orders-table safety net (`reconcile_pick` — paid orders
+//! with a CJ number but no tracking), reconciles CJ track history
+//! (shipped → customer email + CAPI second shot; delivered → `delivered_at`
+//! via the forward-only `webhook_mutate` machine), verifies makeup bills and
+//! the wallet floor.
+//! `review_invites` picks recently-delivered customers (`review_invite_pick`),
+//! mints the review token (`review_invite_mark`) and sends the tokened invite
+//! via the frontend (`email_review_invite`).
 
 use serde_json::{json, Value};
 use worker::*;
@@ -28,35 +32,24 @@ pub async fn run(env: Env) {
     }
 }
 
-/// Walk `/r/*` order markers (bridge `list` with the `/r` prefix) — the pool
-/// shows `reconcile_pick` + `/r` adjacency, i.e. the pick scans these records.
+/// Walk the `reconcile_pick` pool (orders with cj_order_number, no tracking,
+/// status processing/shipped/paid) — the cron safety net for orders whose
+/// webhooks never arrived.
 async fn reconcile_shipped(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
-    let rows = bridge.list(keys::STRIPE_SESSION_PREFIX, 100).await?;
+    let rows = bridge.reconcile_pick().await?;
     for row in rows {
-        let order_num = row
-            .get("order_number")
-            .or_else(|| row.get("orderNumber"))
+        let order_id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let status = row
+            .get("status")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if order_num.is_empty() {
-            continue;
-        }
-        let record = match bridge.get(&format!("{}/{}", keys::PURCH_PREFIX, order_num)).await {
-            Ok(Some(v)) => v,
-            _ => continue,
-        };
-        let status = record.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
-        if status != "paid" && status != "processing" {
-            continue;
-        }
-        let cj_order = record
+        let cj_order = row
             .get("cj_order_number")
-            .or_else(|| record.get("cjOrderId"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if cj_order.is_empty() {
+        if order_id <= 0 || cj_order.is_empty() {
             continue;
         }
         let history = match crate::cj_logistics::track_history(env, &cj_order).await {
@@ -69,15 +62,21 @@ async fn reconcile_shipped(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
         let status_raw = crate::cj_logistics::latest_status(&history);
 
         if crate::cj_logistics::status_is_delivered(&status_raw) {
-            let mut updated = record.clone();
-            updated["status"] = json!("delivered");
-            updated["delivered_at"] = json!(crate::config::now_secs() as u64);
-            let _ = bridge.put(&format!("{}/{}", keys::PURCH_PREFIX, order_num), &updated).await;
-            crate::events::info(env, ev::CJ_ORDER_SHIPPED, "delivered", json!({ "orderNumber": order_num, "delivered_at": true })).await;
+            let r = bridge
+                .mutate_order(order_id, "advance", &track, &cj_order, "delivered")
+                .await
+                .unwrap_or(Value::Null);
+            crate::events::info(
+                env,
+                ev::CJ_ORDER_SHIPPED,
+                "delivered",
+                json!({ "orderId": order_id, "changed": r.get("changed"), "via": "reconcile" }),
+            )
+            .await;
             continue;
         }
         if crate::cj_logistics::status_is_shipped(&status_raw) && status != "shipped" {
-            advance_shipped(env, bridge, &record, &order_num, &cj_order, &track, &carrier).await;
+            advance_shipped(env, bridge, order_id, &cj_order, &track, &carrier).await;
         }
     }
     Ok(())
@@ -86,66 +85,101 @@ async fn reconcile_shipped(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
 async fn advance_shipped(
     env: &Env,
     bridge: &bridge::Bridge,
-    record: &Value,
-    order_num: &str,
+    order_id: i64,
     cj_order: &str,
     track: &str,
     carrier: &str,
 ) {
-    let _order_id = record.get("order_id").and_then(Value::as_i64).unwrap_or(0);
-    let customer_email = record.get("customer_email").and_then(Value::as_str).unwrap_or(crate::email::DEFAULT_FROM);
-    let first_name = record
-        .get("customer_name")
-        .and_then(Value::as_str)
-        .and_then(|n| n.split_whitespace().next())
-        .unwrap_or("Valued Customer");
+    // tracking first (idempotent — the validator only fills an empty slot)
+    let _ = bridge.mutate_order(order_id, "tracking", track, cj_order, "").await;
 
-    let (subject, html) = crate::email::shipped(first_name, order_num, track);
-    match crate::email::send(env, customer_email, &subject, &html).await {
-        Ok(()) => crate::events::info(env, ev::EMAIL_CONFIRM, "reconcile shipped email", json!({ "orderNumber": order_num, "carrier": carrier, "via": "webhook" })).await,
-        Err(e) => crate::events::warn(env, ev::EMAIL_FAILED, &e.to_string(), json!({ "orderNumber": order_num })).await,
+    let ctx = bridge.capi_ctx(order_id).await.ok().flatten();
+    let (customer_email, first_name) = customer_identity(&ctx);
+    let order_ref = crate::extract_cj_number::parent_order_number(order_id);
+
+    let (subject, html) = crate::email::shipped(&first_name, &order_ref, track);
+    match crate::email::send(env, &customer_email, &subject, &html).await {
+        Ok(()) => crate::events::info(env, ev::EMAIL_CONFIRM, "reconcile shipped email", json!({ "orderId": order_id, "carrier": carrier, "via": "reconcile" })).await,
+        Err(e) => crate::events::warn(env, ev::EMAIL_FAILED, &e.to_string(), json!({ "orderId": order_id })).await,
     }
 
-    let mut updated = record.clone();
-    updated["status"] = json!("shipped");
-    updated["tracking_number"] = json!(track);
-    updated["carrier"] = json!(carrier);
-    let _ = bridge.put(&format!("{}/{}", keys::PURCH_PREFIX, order_num), &updated).await;
-    crate::events::info(env, ev::CJ_ORDER_SHIPPED, &format!("{order_num} shipped via {carrier}"), json!({ "cjOrder": cj_order, "probeMatched": true })).await;
+    let r = bridge
+        .mutate_order(order_id, "advance", track, cj_order, "shipped")
+        .await
+        .unwrap_or(Value::Null);
+    crate::events::info(
+        env,
+        ev::CJ_ORDER_SHIPPED,
+        &format!("{order_ref} shipped via {carrier}"),
+        json!({ "orderId": order_id, "tracking": track, "changed": r.get("changed"), "probeMatched": true }),
+    )
+    .await;
 
     // CAPI second shot — re-fire the purchase event id for dedup
-    second_shot(env, bridge, &record, order_num).await;
+    second_shot(env, order_id, &order_ref, &ctx).await;
 }
 
-async fn second_shot(env: &Env, bridge: &bridge::Bridge, record: &Value, order_num: &str) {
-    let ctx = bridge
-        .get(&format!("{}/{}", keys::CATALOG, "capi_context"))
-        .await
-        .ok()
-        .flatten();
+/// Server CAPI second shot — `event_id` = local order id (string), the exact
+/// dedup key the browser pixel uses on the success page.
+async fn second_shot(env: &Env, order_id: i64, order_ref: &str, ctx: &Option<Value>) {
     let Some(ctx) = ctx else {
-        crate::events::warn(env, ev::CAPI_SECOND_SHOT_FAIL, "no capi_context for second shot", json!({ "orderNumber": order_num })).await;
+        crate::events::warn(env, ev::CAPI_SECOND_SHOT_FAIL, "no capi_context for second shot", json!({ "orderId": order_id })).await;
         return;
     };
+    let content_id = content_id_of(ctx);
     let p = crate::capi::Purchase {
-        event_id: order_num,
-        value: record.get("price_at_purchase").and_then(Value::as_f64).unwrap_or(0.0),
+        event_id: &order_id.to_string(),
+        value: ctx.get("total_amount").and_then(Value::as_f64).unwrap_or(0.0),
         currency: "USD",
-        content_id: record.get("product_id").and_then(Value::as_str).unwrap_or(""),
-        source_url: ctx.get("event_source_url").and_then(Value::as_str).unwrap_or("https://laclarc.com"),
-        client_ip: ctx.get("client_ip_address").and_then(Value::as_str),
-        user_agent: ctx.get("client_user_agent").and_then(Value::as_str),
-        fbp: ctx.get("fbp").and_then(Value::as_str),
-        fbc: ctx.get("fbc").and_then(Value::as_str),
-        phone: record.get("customer_phone").and_then(Value::as_str),
+        content_id: &content_id,
+        source_url: "https://laclarc.com",
+        client_ip: None,
+        user_agent: None,
+        fbp: None,
+        fbc: None,
+        phone: ctx.get("customer_phone").and_then(Value::as_str),
     };
     let ok_meta = crate::capi::meta_purchase(env, &p).await.unwrap_or(false);
     let ok_tiktok = crate::capi::tiktok_purchase(env, &p).await.unwrap_or(false);
     if ok_meta || ok_tiktok {
-        crate::events::info(env, ev::CAPI_SECOND_SHOT, "second shot accepted", json!({ "meta": ok_meta, "tiktok": ok_tiktok, "cjOrderId": record.get("cjOrderId").cloned().unwrap_or(json!(null)) })).await;
+        crate::events::info(env, ev::CAPI_SECOND_SHOT, "second shot accepted", json!({ "meta": ok_meta, "tiktok": ok_tiktok, "orderId": order_id, "event_id": order_ref })).await;
     } else {
-        crate::events::warn(env, ev::CAPI_SECOND_SHOT_FAIL, "second shot rejected", json!({ "orderNumber": order_num })).await;
+        crate::events::warn(env, ev::CAPI_SECOND_SHOT_FAIL, "second shot rejected", json!({ "orderId": order_id })).await;
     }
+}
+
+/// `(customer_email, first_name)` — capi_context fields with the production
+/// fallbacks (`DEFAULT_FROM` / "Valued Customer").
+fn customer_identity(ctx: &Option<Value>) -> (String, String) {
+    let email = ctx
+        .as_ref()
+        .and_then(|c| c.get("customer_email"))
+        .and_then(Value::as_str)
+        .unwrap_or(crate::email::DEFAULT_FROM)
+        .to_string();
+    let name = ctx
+        .as_ref()
+        .and_then(|c| c.get("customer_name"))
+        .and_then(Value::as_str)
+        .and_then(|n| n.split_whitespace().next())
+        .unwrap_or("Valued Customer")
+        .to_string();
+    (email, name)
+}
+
+/// Product identity for CAPI `content_ids`: `vid` first, numeric `id` next.
+fn content_id_of(ctx: &Value) -> String {
+    ctx.get("items")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|first| {
+            first
+                .get("vid")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| first.get("id").map(|v| v.to_string()))
+        })
+        .unwrap_or_default()
 }
 
 /// Makeup-bill verification (P0-27): list CJ makeup bills, compare with the
@@ -193,8 +227,8 @@ pub async fn review_invites(env: Env) {
         }
     };
 
-    // pick: delivered orders that were never invited
-    let rows = match bridge.list("review_invite_candidates", 20).await {
+    // pick: delivered orders that were never invited (orders table query)
+    let rows = match bridge.review_pick().await {
         Ok(r) => r,
         Err(e) => {
             crate::events::warn(&env, ev::REVIEW_INVITE_PICK_FAILED, &e.to_string(), json!({})).await;
@@ -202,19 +236,22 @@ pub async fn review_invites(env: Env) {
         }
     };
     for row in rows {
-        let order_id = row.get("order_id").and_then(Value::as_i64).unwrap_or(0);
-        let email = row.get("customer_email").and_then(Value::as_str).unwrap_or_default().to_string();
-        let name = row.get("customer_name").and_then(Value::as_str).unwrap_or("").to_string();
-        if order_id == 0 || email.is_empty() {
+        let order_id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if order_id <= 0 {
             continue;
         }
-        let (subject, html) = crate::email::review_invite(&name, &order_id.to_string());
-        match crate::email::send(&env, &email, &subject, &html).await {
-            Ok(()) => {
+        // 1) mint review_token (idempotent — WHERE review_token IS NULL)
+        if let Err(e) = bridge.review_mark(order_id).await {
+            crate::events::warn(&env, ev::REVIEW_INVITE_PICK_FAILED, &e.to_string(), json!({ "orderId": order_id, "phase": "mark" })).await;
+            continue;
+        }
+        // 2) the frontend sends the tokened invite email (email_review_invite)
+        match bridge.email_review(order_id).await {
+            Ok((true, _)) => {
                 crate::events::info(&env, ev::EMAIL_REVIEW_INVITE, "invite sent", json!({ "orderId": order_id })).await;
-                let _ = bridge
-                    .put(&format!("{}/{}", keys::REVIEW_MARK, order_id), &json!({ "invited_at": crate::config::now_secs() as u64 }))
-                    .await;
+            }
+            Ok((false, reason)) => {
+                crate::events::warn(&env, ev::REVIEW_INVITE_PICK_FAILED, &format!("invite not sent: {reason}"), json!({ "orderId": order_id, "reason": reason })).await;
             }
             Err(e) => {
                 crate::events::warn(&env, ev::REVIEW_INVITE_PICK_FAILED, &e.to_string(), json!({ "orderId": order_id })).await;

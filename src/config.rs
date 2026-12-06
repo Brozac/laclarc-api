@@ -10,7 +10,7 @@ pub const DEFAULT_ORIGINS: &[&str] = &[
     "http://localhost:3000",
 ];
 
-pub const ALLOWED_SETTING_KEYS: &[&str] = &["show_reels", "hidden_route", "hidden_sections"];
+pub const ALLOWED_SETTING_KEYS: &[&str] = &["show_reels", "hidden_routes", "hidden_sections"];
 
 pub fn var(env: &Env, name: &str) -> Option<String> {
     env.var(name).ok().map(|v| v.to_string())

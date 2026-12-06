@@ -279,6 +279,7 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
     let order_ref = crate::extract_cj_number::parent_order_number(order_id);
     if crate::stripe::previously_halted(&bridge, &order_ref).await {
         crate::events::warn(&env, crate::events::types::PAYMENT_GATE_DB, "PREVIOUSLY_HALTED", json!({ "orderId": order_id })).await;
+        let _ = bridge.exchange_defer(order_id, &chosen_id, "", "previously_halted", json!({ "phase": "payment_gate" })).await;
         return;
     }
     if !session_id.is_empty() {
@@ -289,6 +290,7 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
             crate::stripe::Gate::Unpaid { reason } => {
                 crate::stripe::mark_halted(&bridge, &order_ref).await;
                 crate::events::critical(&env, crate::events::types::PAYMENT_GATE_API, "INTERCEPTED", json!({ "orderId": order_id, "reason": reason, "session": "cs_stripe" })).await;
+                let _ = bridge.exchange_defer(order_id, &chosen_id, "", "payment_gate_intercepted", json!({ "reason": reason })).await;
                 let html = format!(
                     "<h2>Exchange booking deferred — payment gate</h2><p>Order <b>#{order_id}</b> was held: session <code>{}</code> ({reason}).</p>",
                     crate::email::escape(&session_id)
@@ -298,6 +300,7 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
             }
             crate::stripe::Gate::ProbeFailed(e) => {
                 crate::events::critical(&env, crate::events::types::FINANCIAL_GATE_PROBE_FAILED, &e, json!({ "orderId": order_id })).await;
+                let _ = bridge.exchange_defer(order_id, &chosen_id, "", "payment_probe_failed", json!({ "error": e })).await;
                 return;
             }
         }
@@ -311,6 +314,7 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
         }
         crate::cj_variant_stock::StockState::OutOfStock | crate::cj_variant_stock::StockState::Ambiguous { .. } => {
             crate::events::critical(&env, crate::events::types::CJ_STOCK_GATE, "OUT_OF_STOCK", json!({ "vid": vid, "have": 0, "need": 1, "warehouses": [] })).await;
+            let _ = bridge.exchange_defer(order_id, &chosen_id, "", "stock_out", json!({ "vid": vid })).await;
             let html = format!(
                 "<h2>Exchange booking deferred — stock gate</h2><p>Order <b>#{order_id}</b>: vid <code>{}</code> is OUT_OF_STOCK.</p>",
                 crate::email::escape(&vid)
@@ -320,6 +324,7 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
         }
         crate::cj_variant_stock::StockState::ProbeFailed(e) => {
             crate::events::critical(&env, crate::events::types::STOCK_GATE_PROBE_FAILED, &e, json!({ "vid": vid })).await;
+            let _ = bridge.exchange_defer(order_id, &chosen_id, "", "stock_probe_failed", json!({ "vid": vid, "error": e })).await;
             return;
         }
     }
@@ -370,11 +375,15 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
             updated["status"] = json!("processing");
             updated["cj_order_number"] = json!(cj_order);
             let _ = bridge.put(&bridge::exchange_record_key(order_id), &updated).await;
+            // orders row: cj_order_number + EXCHANGE_SUCCESS (forward-only) —
+            // keeps tracking reconcile + admin panel in the same source of truth
+            let chosen_title = chosen_title_of(&record, &bridge).await;
+            let _ = bridge.booked(order_id, &cj_order, &chosen_id, &chosen_title).await;
             crate::events::info(&env, crate::events::types::REGULAR_BOOKED, "CJ replacement booked", json!({ "orderId": order_id, "cj_order": cj_order })).await;
 
             // customer confirmation (Serene template)
             let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("Valued Customer");
-            let (subject, html) = crate::email::replacement_confirmed(name, &order_id.to_string(), &chosen_title_of(&record, &bridge).await);
+            let (subject, html) = crate::email::replacement_confirmed(name, &order_id.to_string(), &chosen_title);
             let to = record.get("customer_email").and_then(Value::as_str).unwrap_or(crate::email::DEFAULT_FROM);
             match crate::email::send(&env, to, &subject, &html).await {
                 Ok(()) => crate::events::info(&env, crate::events::types::EMAIL_CONFIRM, "replacement confirmation sent", json!({ "orderId": order_id })).await,
@@ -383,6 +392,9 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
         }
         None => {
             crate::events::critical(&env, crate::events::types::CJ_CONTEXT, "cj_create_failed", json!({ "orderId": order_id, "lastError": last_error })).await;
+            let _ = bridge
+                .exchange_defer(order_id, &chosen_id, "", "cj_create_failed", json!({ "lastError": last_error }))
+                .await;
             let html = format!(
                 "<h2>Exchange booking deferred</h2><p>Order <b>#{order_id}</b>: CJ create failed.</p><pre>{}</pre>",
                 crate::email::escape(&last_error)

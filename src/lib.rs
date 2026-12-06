@@ -64,6 +64,14 @@ async fn route(req: Request, env: &Env, path: &str, method: Method) -> Result<Re
         return cj_webhook::entry(req, env).await;
     }
 
+    // ── CAPI browser second-shot (public, event_id-deduped) ──
+    if path == "/api/payment/second-shot" {
+        if method != Method::Post {
+            return config::json_error(404, "Not found");
+        }
+        return capi::second_shot_endpoint(req, env).await;
+    }
+
     // ── Exchange links (public, token-gated) ──
     if let Some(rest) = path.strip_prefix("/api/exchange/") {
         if rest.is_empty() {

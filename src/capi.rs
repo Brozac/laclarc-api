@@ -185,3 +185,79 @@ pub async fn tiktok_purchase(env: &Env, p: &Purchase<'_>) -> Result<bool> {
     let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
     Ok(resp.status_code() == 200 && code == 0)
 }
+
+// ── browser second-shot endpoint (`POST /api/payment/second-shot`) ──────────
+//
+// Phase E-2: the success page re-fires the Purchase with the full browser
+// fingerprints (`_fbp`/`_fbc` + UA/IP from the request) under the SAME
+// `event_id` (= local order id string) — Meta/TikTok dedup, no double count.
+// Restored 2026-12-07: the route was missing from the re-authored worker
+// (success page fetched it → 404 swallowed).
+pub async fn second_shot_endpoint(mut req: Request, env: &Env) -> Result<Response> {
+    let body: Value = req.json().await.unwrap_or(Value::Null);
+    let order_id = body.get("orderId").and_then(Value::as_i64).unwrap_or(0);
+    if order_id <= 0 || order_id > 2_000_000_000 {
+        return config::json_ok(&json!({ "ok": true, "sent": false, "reason": "bad_order" }));
+    }
+    let fbp = body
+        .get("_fbp")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(String::from);
+    let fbc = body
+        .get("_fbc")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(String::from);
+
+    let bridge = match crate::bridge::Bridge::from_env(env) {
+        Ok(b) => b,
+        Err(_) => return config::json_ok(&json!({ "ok": true, "sent": false, "reason": "bridge" })),
+    };
+    let ctx = match bridge.capi_ctx(order_id).await {
+        Ok(Some(v)) => v,
+        _ => return config::json_ok(&json!({ "ok": true, "sent": false, "reason": "no_ctx" })),
+    };
+
+    let content_id = ctx
+        .get("items")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|first| {
+            first
+                .get("vid")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| first.get("id").map(|v| v.to_string()))
+        })
+        .unwrap_or_default();
+    let ua = crate::config::header(&req, "user-agent")
+        .filter(|s| !s.is_empty() && s.len() <= 512)
+        .map(String::from);
+    let ip = crate::config::header(&req, "cf-connecting-ip")
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .map(String::from);
+    let event_id = order_id.to_string();
+    let p = Purchase {
+        event_id: &event_id,
+        value: ctx.get("total_amount").and_then(Value::as_f64).unwrap_or(0.0),
+        currency: "USD",
+        content_id: &content_id,
+        source_url: "https://laclarc.com",
+        client_ip: ip.as_deref(),
+        user_agent: ua.as_deref(),
+        fbp: fbp.as_deref(),
+        fbc: fbc.as_deref(),
+        phone: ctx.get("customer_phone").and_then(Value::as_str),
+    };
+    let ok_meta = meta_purchase(env, &p).await.unwrap_or(false);
+    let ok_tiktok = tiktok_purchase(env, &p).await.unwrap_or(false);
+    crate::events::info(
+        env,
+        crate::events::types::CAPI_SECOND_SHOT,
+        "browser second shot",
+        json!({ "meta": ok_meta, "tiktok": ok_tiktok, "orderId": order_id }),
+    )
+    .await;
+    config::json_ok(&json!({ "ok": true, "meta": ok_meta, "tiktok": ok_tiktok }))
+}
