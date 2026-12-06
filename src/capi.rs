@@ -197,7 +197,7 @@ pub async fn second_shot_endpoint(mut req: Request, env: &Env) -> Result<Respons
     let body: Value = req.json().await.unwrap_or(Value::Null);
     let order_id = body.get("orderId").and_then(Value::as_i64).unwrap_or(0);
     if order_id <= 0 || order_id > 2_000_000_000 {
-        return config::json_ok(&json!({ "ok": true, "sent": false, "reason": "bad_order" }));
+        return crate::config::json_ok(&json!({ "ok": true, "sent": false, "reason": "bad_order" }));
     }
     let fbp = body
         .get("_fbp")
@@ -212,11 +212,11 @@ pub async fn second_shot_endpoint(mut req: Request, env: &Env) -> Result<Respons
 
     let bridge = match crate::bridge::Bridge::from_env(env) {
         Ok(b) => b,
-        Err(_) => return config::json_ok(&json!({ "ok": true, "sent": false, "reason": "bridge" })),
+        Err(_) => return crate::config::json_ok(&json!({ "ok": true, "sent": false, "reason": "bridge" })),
     };
     let ctx = match bridge.capi_ctx(order_id).await {
         Ok(Some(v)) => v,
-        _ => return config::json_ok(&json!({ "ok": true, "sent": false, "reason": "no_ctx" })),
+        _ => return crate::config::json_ok(&json!({ "ok": true, "sent": false, "reason": "no_ctx" })),
     };
 
     let content_id = ctx
@@ -259,5 +259,5 @@ pub async fn second_shot_endpoint(mut req: Request, env: &Env) -> Result<Respons
         json!({ "meta": ok_meta, "tiktok": ok_tiktok, "orderId": order_id }),
     )
     .await;
-    config::json_ok(&json!({ "ok": true, "meta": ok_meta, "tiktok": ok_tiktok }))
+    crate::config::json_ok(&json!({ "ok": true, "meta": ok_meta, "tiktok": ok_tiktok }))
 }
