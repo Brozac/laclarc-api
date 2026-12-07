@@ -335,6 +335,31 @@ impl Bridge {
         Ok((sent, reason))
     }
 
+    /// Record a booked REGULAR order (cj_order_number + paid→processing) —
+    /// the counterpart of `booked` (exchange) for the /api/orders/fulfill path.
+    pub async fn regular_booked(&self, order_id: i64, number: &str) -> Result<()> {
+        let _ = self
+            .call_action("regular_booked", json!({ "orderId": order_id, "number": number }))
+            .await?;
+        Ok(())
+    }
+
+    /// REGULAR_DEFERRED audit row for a booking that hit a gate (24h retry
+    /// cooldown is enforced by the frontend `fulfill_pick` action).
+    pub async fn regular_defer(&self, order_id: i64, reason: &str) -> Result<()> {
+        let _ = self
+            .call_action("regular_defer", json!({ "orderId": order_id, "reason": reason }))
+            .await?;
+        Ok(())
+    }
+
+    /// Cron safety net pick — paid orders with no CJ number, no exchange
+    /// token, older than 10 minutes, no REGULAR_DEFERRED in the last 24h.
+    pub async fn fulfill_pick(&self) -> Result<Vec<Value>> {
+        let v = self.call_action("fulfill_pick", json!({})).await?;
+        Ok(Self::rows_of(&v, "r"))
+    }
+
     /// Record a booked CJ order on the orders row (cj_order_number +
     /// EXCHANGE_SUCCESS) — used by the exchange booking path.
     pub async fn booked(&self, order_id: i64, cj_number: &str, chosen_id: &str, chosen_title: &str) -> Result<()> {

@@ -19,6 +19,7 @@ pub mod types {
     pub const REGULAR_CJ_CONTEXT: &str = "regular_cj_context";
     pub const REGULAR_DEFER: &str = "regular_defer";
     pub const REGULAR_BOOKED: &str = "regular_booked";
+    pub const REGULAR_BOOK_FAILED: &str = "REGULAR_BOOK_FAILED";
     pub const BOOKING_DEFERRED_PHASEC: &str = "booking_deferred_phasec";
     pub const CJ_CONTEXT: &str = "cj_context";
     pub const CJ_ORDER_SHIPPED: &str = "CJ_ORDER_SHIPPED";

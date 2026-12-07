@@ -23,6 +23,7 @@ mod email;
 mod events;
 mod exchange;
 mod extract_cj_number;
+mod fulfill;
 mod heartbeat;
 mod jwt;
 mod reconcile;
@@ -64,6 +65,14 @@ async fn route(req: Request, env: &Env, path: &str, method: Method) -> Result<Re
         return cj_webhook::entry(req, env).await;
     }
 
+    // ── Regular-order fulfillment (X-PhaseC-Key guarded — pb-fulfill contract) ──
+    if path == "/api/orders/fulfill" {
+        if method != Method::Post {
+            return config::json_error(404, "Not found");
+        }
+        return fulfill::entry(req, env).await;
+    }
+
     // ── CAPI browser second-shot (public, event_id-deduped) ──
     if path == "/api/payment/second-shot" {
         if method != Method::Post {
@@ -96,6 +105,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         "*/15 * * * *" => {
             ctx.wait_until(heartbeat::run(env.clone()));
             ctx.wait_until(reconcile::run(env.clone()));
+            ctx.wait_until(fulfill::sweep(env.clone()));
         }
         // review invites (daily 10:00 UTC)
         "0 10 * * *" => {
