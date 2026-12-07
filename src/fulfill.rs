@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use worker::*;
 
 use crate::bridge::Bridge;
-use crate::events::ev;
+use crate::events::types as ev;
 
 /// Outcome of one fulfillment attempt.
 pub enum Outcome {
@@ -42,8 +42,8 @@ pub enum Outcome {
 
 // ── endpoint ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-pub async fn entry(mut req: Request, env: Env) -> Result<Response> {
-    let key = crate::config::secret(&env, "PHASEC_BRIDGE_KEY").unwrap_or_default();
+pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
+    let key = crate::config::secret(env, "PHASEC_BRIDGE_KEY").unwrap_or_default();
     let provided = crate::config::header(&req, "x-phasec-key").unwrap_or_default();
     if key.is_empty() || !crate::config::ct_eq(provided.as_bytes(), key.as_bytes()) {
         return crate::config::json_error(401, "Unauthorized");
@@ -54,14 +54,14 @@ pub async fn entry(mut req: Request, env: Env) -> Result<Response> {
     if order_id <= 0 || order_id > 2_000_000_000 {
         return crate::config::json_ok(&json!({ "ok": false, "reason": "bad_order" }));
     }
-    let bridge = match Bridge::from_env(&env) {
+    let bridge = match Bridge::from_env(env) {
         Ok(b) => b,
         Err(e) => {
-            crate::events::critical(&env, ev::BRIDGE_CONTEXT_FAILED, &e.to_string(), json!({ "orderId": order_id })).await;
+            crate::events::critical(env, ev::BRIDGE_CONTEXT_FAILED, &e.to_string(), json!({ "orderId": order_id })).await;
             return crate::config::json_error(500, "Bridge unavailable");
         }
     };
-    match fulfill_order(&env, &bridge, order_id).await {
+    match fulfill_order(env, &bridge, order_id).await {
         Outcome::Booked(number) => crate::config::json_ok(&json!({ "ok": true, "booked": true, "cjOrder": number })),
         Outcome::AlreadyBooked => crate::config::json_ok(&json!({ "ok": true, "booked": true, "already": true })),
         Outcome::Deferred(reason) => crate::config::json_ok(&json!({ "ok": false, "booked": false, "reason": reason })),
