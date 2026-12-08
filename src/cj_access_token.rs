@@ -14,7 +14,30 @@
 //! carries openId; the stored secret is simply unused).
 
 use serde_json::{json, Value};
+use wasm_bindgen::{wasm_bindgen, JsValue};
 use worker::*;
+
+// 🔧 CJ-AUTH-2 (2026-12-09): mint QPS 1/s — العاصفة الباردة (deploy جديد / انتهاء
+//    الكاش + بزاف isolates كيطلبو نفس اللحظة) كتضرب 429 `1600200 QPS limit is 1
+//    time/1second` → cj_auth_failed → cj_balance fail-open → createOrder فشل →
+//    defer عام 24h بلا فايدة. الحل: retry مع backoff + إعادة قراءة الكاش المشترك
+//    بعد كل انتظار (isolate آخر يمكن سخّنو فالوساطة).
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = setTimeout)]
+    fn js_set_timeout(callback: &js_sys::Function, ms: f64);
+}
+
+async fn delay_ms(ms: u64) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        let resolve = resolve.clone();
+        let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        js_set_timeout(&js_sys::Function::unchecked_from_js(cb), ms as f64);
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
 
 const TOKEN_PATH: &str = "/authentication/getAccessToken";
 /// Refresh one minute before the advertised expiry.
@@ -73,6 +96,12 @@ pub async fn token(env: &Env) -> Result<String> {
         match res {
             Ok(d) => break Ok(d),
             Err(e) if e.to_string().contains("1600200") => {
+                if attempts >= 3 {
+                    break Err(e); // 3 محاولات 429 — خلّي التشغيلة الجاية تكمل
+                }
+                // 🔧 CJ-AUTH-2: QPS 1/s — نسنى 1.5s قبل العاود (بدون هادا العاود
+                //    فوري كيرجع 429 تاني)، ونعطيو isolate الفائز وقت يكتب الكاش
+                delay_ms(1500).await;
                 if let Some(b) = &bridge {
                     if let Ok(Some(v)) = b.get(KV_TOKEN_KEY).await {
                         let tok = v.get("token").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -84,9 +113,6 @@ pub async fn token(env: &Env) -> Result<String> {
                             return Ok(tok);
                         }
                     }
-                }
-                if attempts >= 3 {
-                    break Err(e); // 3 محاولات 429 — خلّي التشغيلة الجاية تكمل
                 }
             }
             Err(e) => break Err(e),
