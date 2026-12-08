@@ -83,6 +83,21 @@ pub fn now_secs() -> f64 {
     js_sys::Date::now() / 1000.0
 }
 
+/// Wall-clock sleep — CJ account QPS is **1 request/second** (2026-12-09
+/// discovery: parallel cron phases + parallel calls → 1600200 everywhere) and
+/// the shared Workers egress IP adds its own 10/s limit. Wall-clock, not CPU —
+/// safe inside Workers. Used between CJ calls/phases.
+pub async fn sleep_ms(ms: u64) {
+    let p = js_sys::Promise::new(&mut |resolve, _| {
+        let global = js_sys::global();
+        if let Ok(f) = js_sys::Reflect::get(&global, &js_sys::JsValue::from_str("setTimeout")) {
+            let f = js_sys::Function::from(f);
+            let _ = f.call2(&global, &resolve, &js_sys::JsValue::from_f64(ms as f64));
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+}
+
 /// Constant-time equality for secret comparisons.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {

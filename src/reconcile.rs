@@ -42,14 +42,13 @@ pub async fn run(env: Env) {
 /// Now: (1) the floor alert fires, (2) when balance > 0, orders paused on
 /// `cj_insufficient_balance` are re-fired in the same tick (JIT resume).
 async fn wallet_check(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
-    // cj_fetch كيحلّي الـ envelope → الراجع هو `data` مباشرة ({amount, …})
-    let data = crate::cj_fetch::cj_get(env, crate::cj_fetch::CJ_BASE, "/shopping/pay/getBalance", "").await?;
-    let amount = data.get("amount").and_then(Value::as_f64);
-    let Some(amount) = amount else {
-        // شكل غير متوقع — إنذار مقيّد (مرة فالساعة) باش ما يبقاش صامت
-        const ODD_FLAG: &str = "CJ_WALLET_PROBE_ODD";
+    // 🩹 CJ-QPS (2026-12-09): كاش مشترك 5 دقايق (cj_fetch::balance_cached) —
+    //    sweep funding gate + هاد المرحلة كيتقاسمو probe واحد (QPS 1/s).
+    let Some(amount) = crate::cj_fetch::balance_cached(env).await else {
+        // probe فاشل — إنذار مقيّد (مرة فالساعة) باش ما يبقاش صامت
+        const FAIL_FLAG: &str = "CJ_WALLET_PROBE_FAIL";
         let at = bridge
-            .get(ODD_FLAG)
+            .get(FAIL_FLAG)
             .await
             .ok()
             .flatten()
@@ -57,9 +56,9 @@ async fn wallet_check(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
             .unwrap_or(0.0);
         if crate::config::now_secs() - at > 3600.0 {
             let _ = bridge
-                .put(ODD_FLAG, &json!({ "at": crate::config::now_secs() }))
+                .put(FAIL_FLAG, &json!({ "at": crate::config::now_secs() }))
                 .await;
-            crate::events::warn(env, ev::CJ_CONTEXT, "getBalance: no data.amount in response", json!({})).await;
+            crate::events::warn(env, ev::CJ_CONTEXT, "getBalance probe failed", json!({})).await;
         }
         return Ok(());
     };
@@ -73,7 +72,10 @@ async fn wallet_check(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
     // 2) استئناف JIT — إلا كاين فلوس، عاود الأوردرات الموقوفة على التمويل
     if amount > 0.0 {
         let rows = bridge.funding_pick().await?;
-        for row in rows {
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                crate::config::sleep_ms(1200).await; // QPS 1/s
+            }
             let id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
             if id <= 0 {
                 continue;

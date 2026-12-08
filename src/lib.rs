@@ -102,10 +102,16 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
     let cron = event.cron().to_string();
     match cron.as_str() {
         // heartbeat + CJ reconcile (makeup bills, wallet, shipped reconcile)
+        // 🩹 CJ-QPS (2026-12-09): CJ كيحدد **1 طلب/ثانية** للحساب — المراحل
+        //    المتوازية كانت كتضرب 1600200 على بعضها. دابا متسلسلين + تباعد.
         "*/15 * * * *" => {
-            ctx.wait_until(heartbeat::run(env.clone()));
-            ctx.wait_until(reconcile::run(env.clone()));
-            ctx.wait_until(fulfill::sweep(env.clone()));
+            ctx.wait_until(async move {
+                heartbeat::run(env.clone()).await;
+                crate::config::sleep_ms(1200).await;
+                reconcile::run(env.clone()).await;
+                crate::config::sleep_ms(1200).await;
+                fulfill::sweep(env).await;
+            });
         }
         // review invites (daily 10:00 UTC)
         "0 10 * * *" => {

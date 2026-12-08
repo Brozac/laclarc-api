@@ -82,10 +82,13 @@ pub async fn sweep(env: Env) {
             return;
         }
     };
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         let id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
         if id <= 0 {
             continue;
+        }
+        if i > 0 {
+            crate::config::sleep_ms(1200).await; // CJ QPS 1/s — التباعد إجباري
         }
         match fulfill_order(&env, &bridge, id).await {
             Outcome::Booked(number) => {
@@ -198,11 +201,37 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
 
     let mut booked: Option<String> = None;
     let mut last_error = String::new();
+
+    // 4.6) freight — `logisticName` إجباري فـ createOrderV3 (docs 1.2/1.3):
+    //      freightCalculate → أول خيار متاح. فشل = defer مرئي (ما كنخمّنوش).
+    let ship_country = ship.get("country").and_then(Value::as_str).unwrap_or("US");
+    let freight_body = json!({
+        "startCountryCode": "CN",
+        "endCountryCode": ship_country,
+        "products": items.iter().map(|it| json!({
+            "vid": it.get("vid"), "quantity": it.get("quantity"),
+        })).collect::<Vec<_>>(),
+    });
+    let logistic = match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/logistic/freightCalculate", &freight_body).await {
+        Ok(d) => crate::cj_fetch::find_logistic_name(&d).unwrap_or_default(),
+        Err(e) => {
+            last_error = e.to_string();
+            String::new()
+        }
+    };
+    if logistic.is_empty() {
+        last_error = if last_error.is_empty() { "freightCalculate returned no logistics option".into() } else { last_error };
+        crate::events::critical(env, ev::CJ_CONTEXT, "freight/logistics unavailable", json!({ "orderId": order_id, "lastError": last_error })).await;
+        defer(env, bridge, order_id, "logistics_unavailable").await;
+        notify_admin_hard(env, order_id, "no CJ logistics option for this destination", &last_error).await;
+        return Outcome::Deferred("logistics_unavailable".into());
+    }
+
     for (attempt, n) in crate::extract_cj_number::walk(base).enumerate() {
         if attempt as u32 > crate::extract_cj_number::NUMBER_WALK_CAP {
             break;
         }
-        let payload = build_cj_order(env, &ship, name, phone, &items, n);
+        let payload = build_cj_order(env, &ship, name, phone, &items, n, &logistic);
         match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload).await {
             Ok(data) => {
                 let cj = data
@@ -293,15 +322,10 @@ async fn notify_admin_hard(env: &Env, order_id: i64, title: &str, detail: &str) 
 
 // ── funding gate (2026-12-09 — نقطة عمياء NP/CJ مكتشفة حي) ────────────────────
 
-/// CJ wallet balance — GET /shopping/pay/getBalance (docs 2.1).
-/// `cj_fetch` unwraps the envelope → the returned object IS `data`
-/// (`{amount, noWithdrawalAmount, freezeAmount}`). None = probe failed
-/// (caller fails open — CJ نفسو كيرفض إلا الرصيد خاوي).
+/// CJ wallet balance — shared 5-min cache (cj_fetch::balance_cached):
+/// wallet_check + هاد البوابة كيتقاسمو probe واحد (QPS 1/s).
 async fn cj_balance(env: &Env) -> Option<f64> {
-    let data = crate::cj_fetch::cj_get(env, crate::cj_fetch::CJ_BASE, "/shopping/pay/getBalance", "")
-        .await
-        .ok()?;
-    data.get("amount").and_then(Value::as_f64)
+    crate::cj_fetch::balance_cached(env).await
 }
 
 /// Classification of a CJ create failure — funding problems get a fast retry
@@ -492,14 +516,20 @@ fn parse_items(v: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// CJ createOrderV3 payload — same shape the exchange path books with
-/// (`build_cj_order` in exchange.rs), sourced from the orders row instead of
-/// the exchange record.
-fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Value], n: i64) -> Value {
+/// CJ createOrderV3 payload — **V3 contract (2026-12-09 rewrite)**: the old
+/// shape (shippingAddress object · `productQuantity` · top-level
+/// storeLineItemId · `platforms`) was the legacy v1 form — CJ answered
+/// 1600300 "body required / correctly typed fields". Per current docs:
+/// string address · `products[]` (vid+quantity+storeLineItemId per line) ·
+/// required `logisticName` · `payType: 2` (pay from wallet while creating) ·
+/// `platform: "Api"` · shopLogisticsType 2 (API orders can't use 1/3).
+fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Value], n: i64, logistic: &str) -> Value {
     let get = |k: &str| ship.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let country = get("country");
-    // borrow قبل move — country كيتستهلك فالاسم ثم يتحرك للكود
     let country_name_str = country_name(&country).unwrap_or("United States").to_string();
+    let line1 = get("line1");
+    let line2 = get("line2");
+    let addr = if line2.is_empty() { line1.clone() } else { format!("{line1} {line2}") };
     json!({
         "orderNumber": crate::extract_cj_number::parent_order_number(n),
         "fromCountryCode": "CN",
@@ -507,18 +537,23 @@ fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Val
         "shippingCountry": country_name_str,
         "shippingProvince": get("state"),
         "shippingCity": get("city"),
-        "shippingAddress": { "line1": get("line1"), "line2": get("line2") },
+        "shippingCounty": "",
+        "shippingAddress": addr,
+        "shippingAddress2": line2,
         "shippingZip": if get("postal_code").is_empty() { "10001".to_string() } else { get("postal_code") },
         "shippingPhone": phone,
         "shippingCustomerName": name,
-        "payType": "BALANCE",
-        "productQuantity": items,
-        "storeLineItemId": crate::extract_cj_number::line_item_id(n),
-        "logisticsMiss": false,
-        "interceptOrderReasons": [],
-        "shopLogisticsType": "",
+        "logisticName": logistic,
+        "payType": 2,
+        "shopLogisticsType": 2,
+        "orderFlow": 1,
+        "platform": "Api",
         "isSandbox": crate::sandbox_flag::is_sandbox(env),
-        "platforms": "LACLARC_ORDER",
+        "products": items.iter().map(|it| json!({
+            "vid": it.get("vid"),
+            "quantity": it.get("quantity"),
+            "storeLineItemId": crate::extract_cj_number::line_item_id(n),
+        })).collect::<Vec<_>>(),
     })
 }
 

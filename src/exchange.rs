@@ -330,6 +330,23 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
     }
 
     // ── 3) CJ booking (V3 with V2 fallback) ──
+    // 🩹 CJ-QPS/V3 (2026-12-09): logisticName إجباري — freightCalculate قبل.
+    let freight_body = json!({
+        "startCountryCode": "CN",
+        "endCountryCode": "US",
+        "products": [{ "vid": vid, "quantity": 1 }],
+    });
+    let logistic = match crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, "/logistic/freightCalculate", &freight_body).await {
+        Ok(d) => crate::cj_fetch::find_logistic_name(&d).unwrap_or_default(),
+        Err(e) => {
+            let _ = bridge.exchange_defer(order_id, &chosen_id, "", "logistics_unavailable", json!({ "vid": vid, "error": e.to_string() })).await;
+            return;
+        }
+    };
+    if logistic.is_empty() {
+        let _ = bridge.exchange_defer(order_id, &chosen_id, "", "logistics_unavailable", json!({ "vid": vid, "error": "no logistics option" })).await;
+        return;
+    }
     let base = record.get("base_number").and_then(Value::as_i64).unwrap_or(order_id);
     let mut booked: Option<Value> = None;
     let mut last_error = String::new();
@@ -337,7 +354,7 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
         if attempt as u32 > crate::extract_cj_number::NUMBER_WALK_CAP {
             break;
         }
-        let payload = build_cj_order(&env, &record, &vid, n);
+        let payload = build_cj_order(&env, &record, &vid, n, &logistic);
         match crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload).await {
             Ok(data) => {
                 booked = Some(data);
@@ -428,7 +445,7 @@ async fn chosen_title_of(record: &Value, bridge: &bridge::Bridge) -> String {
 
 /// CJ createOrderV3 payload — shipping fallbacks from the constant pool:
 /// `1234567890` phone, `10001` zip, `United States` country, `CN` origin.
-fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64) -> Value {
+fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str) -> Value {
     let phone = record.get("customer_phone").and_then(Value::as_str).unwrap_or("1234567890");
     let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("customer");
     let city = record.get("customer_city").and_then(Value::as_str).unwrap_or("");
@@ -437,6 +454,8 @@ fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64) -> Value {
     let line2 = record.get("address2").and_then(Value::as_str).unwrap_or("");
     let zip = record.get("postal_code").and_then(Value::as_str).unwrap_or("10001");
     let sandbox = crate::sandbox_flag::is_sandbox(env);
+    // V3 contract (2026-12-09): عنوان string · products[] · logisticName · payType 2
+    let addr = if line2.trim().is_empty() { line1.trim().to_string() } else { format!("{} {}", line1.trim(), line2.trim()) };
     json!({
         "orderNumber": crate::extract_cj_number::parent_order_number(n),
         "fromCountryCode": "CN",
@@ -444,18 +463,18 @@ fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64) -> Value {
         "shippingCountry": "United States",
         "shippingProvince": state,
         "shippingCity": city,
-        "shippingAddress": { "line1": line1, "line2": line2 },
+        "shippingCounty": "",
+        "shippingAddress": addr,
+        "shippingAddress2": line2,
         "shippingZip": zip,
         "shippingPhone": phone,
         "shippingCustomerName": name,
-        "payType": "BALANCE",
-        "productQuantity": [{ "vid": vid, "quantity": 1 }],
-        "storeLineItemId": crate::extract_cj_number::line_item_id(n),
-        "logisticsMiss": false,
-        "interceptOrderReasons": [],
-        "orderFlow": record.get("orderFlow").cloned().unwrap_or(json!(0)),
-        "shopLogisticsType": record.get("shopLogisticsType").cloned().unwrap_or(json!("")),
+        "logisticName": logistic,
+        "payType": 2,
+        "shopLogisticsType": record.get("shopLogisticsType").cloned().unwrap_or(json!(2)),
+        "orderFlow": record.get("orderFlow").cloned().unwrap_or(json!(1)),
+        "platform": "Api",
         "isSandbox": sandbox,
-        "platforms": "LACLARC_ORDER",
+        "products": [{ "vid": vid, "quantity": 1, "storeLineItemId": crate::extract_cj_number::line_item_id(n) }],
     })
 }
