@@ -51,6 +51,8 @@ pub mod keys {
     pub const WALLET_TX: &str = "CJ_WALLET_TX";
     pub const MAKEUP_EVENT: &str = "CJ_MAKEUP_EVENT";
     pub const WALLET_MIN_ALERT: &str = "CJ_WALLET_MIN_ALERT";
+    /// إيميل التمويل مرة وحدة لكل طلب (prefix + order_id)
+    pub const FUNDING_ALERT: &str = "CJ_FUNDING_ALERT";
     pub const CAPI_SECOND_SHOT: &str = "CAPI_SECOND_SHOT";
     pub const CATALOG: &str = "WEBHOOK_CATALOG";
 }
@@ -357,6 +359,14 @@ impl Bridge {
     /// token, older than 10 minutes, no REGULAR_DEFERRED in the last 24h.
     pub async fn fulfill_pick(&self) -> Result<Vec<Value>> {
         let v = self.call_action("fulfill_pick", json!({})).await?;
+        Ok(Self::rows_of(&v, "r"))
+    }
+
+    /// JIT funding resume pick — paid orders paused on cj_insufficient_balance
+    /// (defer older than 2 min, within the 72h window). Called only when the
+    /// wallet balance probe says money arrived.
+    pub async fn funding_pick(&self) -> Result<Vec<Value>> {
+        let v = self.call_action("funding_pick", json!({})).await?;
         Ok(Self::rows_of(&v, "r"))
     }
 

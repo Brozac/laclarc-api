@@ -1,12 +1,28 @@
-//! CJ access token — minted from `CJ_API_KEY` + `CJ_OPEN_ID`
-//! (`POST /data/accessToken`), cached in-process until near expiry.
+//! CJ access token — **apiKey mode** (docs `api2/api/auth.html#_1-1-get-access-token-post`).
+//!
+//! 🩹 CJ-AUTH (2026-12-09): CJ retired the old `/data/accessToken` {apiKey,
+//! openId} interface — it now answers `1600101 "Interface not found"` (dead
+//! since 2026-12-06 18:15 UTC → EVERY CJ call went down with it: booking,
+//! logistics, makeup, wallet). The live interface is
+//! `POST /authentication/getAccessToken` with `{"apiKey": …}` — body only,
+//! no openId. Token validity: 180 days · QPS 1/s on minting · CJ serves the
+//! SAME token within a 24h server-side window.
+//!
+//! Caching: in-process (2h, conservative — inside the 24h window) + one
+//! shared bridge-KV entry so parallel isolates don't race the QPS limit.
+//! `CJ_OPEN_ID` is no longer required for minting (the response still
+//! carries openId; the stored secret is simply unused).
 
 use serde_json::{json, Value};
 use worker::*;
 
-const TOKEN_PATH: &str = "/data/accessToken";
+const TOKEN_PATH: &str = "/authentication/getAccessToken";
 /// Refresh one minute before the advertised expiry.
 const SAFETY_MARGIN_SECS: f64 = 60.0;
+/// In-process TTL — well inside CJ's 24h server-side token cache window.
+const CACHE_TTL_SECS: f64 = 7200.0;
+/// Shared cross-isolate cache key (bridge KV).
+const KV_TOKEN_KEY: &str = "CJ_ACCESS_TOKEN_CACHE";
 
 struct Cached {
     token: String,
@@ -19,6 +35,7 @@ thread_local! {
 
 /// Valid access token — `cj_auth: …` / `cj_auth_failed` error taxonomy.
 pub async fn token(env: &Env) -> Result<String> {
+    // 1) in-process hit
     if let Some(hit) = CACHE.with(|c| {
         c.borrow()
             .as_ref()
@@ -28,11 +45,24 @@ pub async fn token(env: &Env) -> Result<String> {
         return Ok(hit);
     }
 
-    let api_key = crate::cj_fetch::require_api_key(env)?;
-    let open_id = crate::config::secret(env, "CJ_OPEN_ID")
-        .ok_or_else(|| Error::RustError("CJ_OPEN_ID missing".into()))?;
+    // 2) cross-isolate hit (bridge KV — مين يسبق يدير mint، البقية كيقراو)
+    let bridge = Bridge::from_env(env).ok();
+    if let Some(b) = &bridge {
+        if let Ok(Some(v)) = b.get(KV_TOKEN_KEY).await {
+            let token = v.get("token").and_then(Value::as_str).unwrap_or_default().to_string();
+            let exp = v.get("expires_at").and_then(Value::as_f64).unwrap_or(0.0);
+            if !token.is_empty() && exp > crate::config::now_secs() + SAFETY_MARGIN_SECS {
+                CACHE.with(|c| {
+                    *c.borrow_mut() = Some(Cached { token: token.clone(), expires_at: exp });
+                });
+                return Ok(token);
+            }
+        }
+    }
 
-    let body = json!({ "apiKey": api_key, "openId": open_id });
+    // 3) mint — apiKey mode (openId ما بقاش مطلوب)
+    let api_key = crate::cj_fetch::require_api_key(env)?;
+    let body = json!({ "apiKey": api_key });
     let data = crate::cj_fetch::cj_post_open(env, crate::cj_fetch::CJ_BASE, TOKEN_PATH, &body)
         .await
         .map_err(|e| Error::RustError(format!("cj_auth_failed: {e}")))?;
@@ -43,14 +73,20 @@ pub async fn token(env: &Env) -> Result<String> {
         .and_then(Value::as_str)
         .ok_or_else(|| Error::RustError("cj_auth_failed: unknown accessToken response".into()))?
         .to_string();
+    // الرد الجديد كيجيب accessTokenExpiryDate (تاريخ) ماشي expiresIn —
+    // fallback 7200s محافظ: التوكن صالح 180 يوم والكاش ديال CJ 24h
     let ttl = data
         .get("expiresIn")
         .or_else(|| data.get("expires_in"))
         .and_then(Value::as_f64)
-        .unwrap_or(7200.0);
+        .unwrap_or(CACHE_TTL_SECS);
 
+    let expires_at = crate::config::now_secs() + ttl;
     CACHE.with(|c| {
-        *c.borrow_mut() = Some(Cached { token: access.clone(), expires_at: crate::config::now_secs() + ttl });
+        *c.borrow_mut() = Some(Cached { token: access.clone(), expires_at });
     });
+    if let Some(b) = &bridge {
+        let _ = b.put(KV_TOKEN_KEY, &json!({ "token": access, "expires_at": expires_at })).await;
+    }
     Ok(access)
 }

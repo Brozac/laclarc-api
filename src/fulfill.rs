@@ -101,7 +101,8 @@ pub async fn sweep(env: Env) {
 
 // ── one order — gates + booking + marking ────────────────────────────────────
 
-async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> Outcome {
+/// pub(crate): the reconcile wallet-check resume (JIT funding) re-fires it.
+pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> Outcome {
     // 1) context from D1 (via the phasec validator)
     let order = match bridge.regular_ctx(order_id).await {
         Ok(Some(o)) => o,
@@ -173,6 +174,18 @@ async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> Outcome {
         notify_admin_hard(env, order_id, "no bookable items", "items JSON had no {vid, quantity} entries").await;
         return Outcome::Deferred("items_missing".into());
     }
+
+    // 4.5) funding gate — CJ wallet (2026-12-09): خاوي = وقّف قبل ما نجيبو
+    //      لوما CJ (فشل صامت → defer عام 24h). فشل القراءة = fail-open.
+    let balance_known = match cj_balance(env).await {
+        Some(b) if b <= 0.0 => {
+            crate::events::critical(env, ev::CJ_FUNDING_NEEDED, "CJ wallet empty — booking paused (JIT funding)", json!({ "orderId": order_id, "balance": b })).await;
+            funding_email(env, bridge, order_id, &order, Some(b), "").await;
+            defer(env, bridge, order_id, "cj_insufficient_balance").await;
+            return Outcome::Deferred("cj_insufficient_balance".into());
+        }
+        other => other, // رصيد > 0 ولا probe فاشل — كمّل المسار العادي
+    };
 
     let name = order.get("customer_name").and_then(Value::as_str).unwrap_or("customer");
     let phone = order.get("customer_phone").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("1234567890");
@@ -247,10 +260,18 @@ async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> Outcome {
             Outcome::Booked(cj)
         }
         None => {
-            crate::events::critical(env, ev::CJ_CONTEXT, "cj_create_failed", json!({ "orderId": order_id, "lastError": last_error })).await;
-            defer(env, bridge, order_id, "cj_create_failed").await;
-            notify_admin_hard(env, order_id, "CJ create failed", &last_error).await;
-            Outcome::Deferred("cj_create_failed".into())
+            if is_funding_error(&last_error) {
+                // رصيد جزئي ولا رفض CJ ديال التمويل — مسار سريع (20د) ماشي 24h
+                crate::events::critical(env, ev::CJ_FUNDING_NEEDED, "CJ wallet insufficient — booking paused (JIT funding)", json!({ "orderId": order_id, "balance": balance_known, "cjError": last_error })).await;
+                funding_email(env, bridge, order_id, &order, balance_known, &last_error).await;
+                defer(env, bridge, order_id, "cj_insufficient_balance").await;
+                Outcome::Deferred("cj_insufficient_balance".into())
+            } else {
+                crate::events::critical(env, ev::CJ_CONTEXT, "cj_create_failed", json!({ "orderId": order_id, "lastError": last_error })).await;
+                defer(env, bridge, order_id, "cj_create_failed").await;
+                notify_admin_hard(env, order_id, "CJ create failed", &last_error).await;
+                Outcome::Deferred("cj_create_failed".into())
+            }
         }
     }
 }
@@ -268,6 +289,77 @@ async fn notify_admin_hard(env: &Env, order_id: i64, title: &str, detail: &str) 
         crate::email::escape(detail)
     );
     let _ = crate::email::notify_admin(env, "[Laclarc] Regular fulfillment deferred", &html).await;
+}
+
+// ── funding gate (2026-12-09 — نقطة عمياء NP/CJ مكتشفة حي) ────────────────────
+
+/// CJ wallet balance — GET /shopping/pay/getBalance (docs 2.1).
+/// `cj_fetch` unwraps the envelope → the returned object IS `data`
+/// (`{amount, noWithdrawalAmount, freezeAmount}`). None = probe failed
+/// (caller fails open — CJ نفسو كيرفض إلا الرصيد خاوي).
+async fn cj_balance(env: &Env) -> Option<f64> {
+    let data = crate::cj_fetch::cj_get(env, crate::cj_fetch::CJ_BASE, "/shopping/pay/getBalance", "")
+        .await
+        .ok()?;
+    data.get("amount").and_then(Value::as_f64)
+}
+
+/// Classification of a CJ create failure — funding problems get a fast retry
+/// loop (20 min) instead of the generic 24h defer, so a top-up resumes
+/// booking automatically (JIT).
+fn is_funding_error(last_error: &str) -> bool {
+    let s = last_error.to_lowercase();
+    s.contains("insufficient") || s.contains("balance")
+}
+
+/// Owner email — the ONE manual step in the whole crypto JIT loop: top up the
+/// CJ wallet (Bybit Card / PayPal / Wire — CJ accepts no crypto directly, and
+/// the Bybit Card has no spending API on either side). Booking then resumes
+/// automatically within ≤15 min — no other action needed. Sent ONCE per order.
+async fn funding_email(
+    env: &Env,
+    bridge: &Bridge,
+    order_id: i64,
+    order: &Value,
+    balance: Option<f64>,
+    cj_error: &str,
+) {
+    let flag = format!("{}/{}", crate::bridge::keys::FUNDING_ALERT, order_id);
+    if bridge.get(&flag).await.ok().flatten().is_some() {
+        return; // سبق نبضن لنفس الطلب — الحدث فالـ KV كافي
+    }
+    let _ = bridge.put(&flag, &json!({ "at": crate::config::now_secs() as u64 })).await;
+    let order_ref = order.get("order_number").and_then(Value::as_str).unwrap_or("#");
+    let bal = match balance {
+        Some(b) => format!("${:.2}", b),
+        None => "unknown".to_string(),
+    };
+    let subject = format!("[Laclarc] CJ funding needed — {order_ref} paused (wallet {bal})");
+    let err_block = if cj_error.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p><strong>CJ response:</strong></p><pre>{}</pre>",
+            crate::email::escape(cj_error)
+        )
+    };
+    let html = format!(
+        "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
+<h2>CJ wallet needs funding</h2>\
+<p>Paid order <strong>{}</strong> (#{} · ${:.2}) is waiting — the CJ wallet balance is <strong>{}</strong>, \
+too low to book it.</p>\
+<p><strong>The only step (≈1 minute):</strong> My CJ → Finance → Wallet → <strong>Top up</strong> — \
+pay with your <strong>Bybit Card</strong> (saved as a card payment method) or PayPal / Wire.</p>\
+<p>After the top-up <strong>nothing else is needed</strong>: the system sees the balance within ≤15 minutes \
+and books the order automatically (JIT resume).</p>\
+{}<p style=\"color:#888;\">This pause is visible in Admin → events as CJ_FUNDING_NEEDED / REGULAR_DEFERRED.</p></div>",
+        crate::email::escape(order_ref),
+        order_id,
+        order.get("total").and_then(Value::as_f64).unwrap_or(0.0),
+        bal,
+        err_block
+    );
+    let _ = crate::email::notify_admin(env, &subject, &html).await;
 }
 
 // ── payload builders ─────────────────────────────────────────────────────────

@@ -30,6 +30,66 @@ pub async fn run(env: Env) {
     if let Err(e) = verify_makeup_bills(&env, &bridge).await {
         crate::events::warn(&env, ev::RECONCILE_PICK_FAILED, &e.to_string(), json!({ "phase": "makeup" })).await;
     }
+    if let Err(e) = wallet_check(&env, &bridge).await {
+        crate::events::warn(&env, ev::RECONCILE_PICK_FAILED, &e.to_string(), json!({ "phase": "wallet" })).await;
+    }
+}
+
+/// CJ wallet probe (docs 2.1 getBalance) — wired 2026-12-09.
+/// Until now: the floor alert (`wallet::maybe_min_alert`) had NO caller (dead
+/// code — an empty wallet surfaced only as a generic cj_create_failed defer
+/// with a 24h retry) and money arriving did NOT resume paused bookings.
+/// Now: (1) the floor alert fires, (2) when balance > 0, orders paused on
+/// `cj_insufficient_balance` are re-fired in the same tick (JIT resume).
+async fn wallet_check(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
+    // cj_fetch كيحلّي الـ envelope → الراجع هو `data` مباشرة ({amount, …})
+    let data = crate::cj_fetch::cj_get(env, crate::cj_fetch::CJ_BASE, "/shopping/pay/getBalance", "").await?;
+    let amount = data.get("amount").and_then(Value::as_f64);
+    let Some(amount) = amount else {
+        // شكل غير متوقع — إنذار مقيّد (مرة فالساعة) باش ما يبقاش صامت
+        const ODD_FLAG: &str = "CJ_WALLET_PROBE_ODD";
+        let at = bridge
+            .get(ODD_FLAG)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("at").and_then(Value::as_f64))
+            .unwrap_or(0.0);
+        if crate::config::now_secs() - at > 3600.0 {
+            let _ = bridge
+                .put(ODD_FLAG, &json!({ "at": crate::config::now_secs() }))
+                .await;
+            crate::events::warn(env, ev::CJ_CONTEXT, "getBalance: no data.amount in response", json!({})).await;
+        }
+        return Ok(());
+    };
+
+    // 1) حد الرصيد الأدنى — الكود القديم كان ميت، مربوط دابا (floor من env)
+    let min = crate::config::var(env, "CJ_WALLET_MIN")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(50.0);
+    crate::wallet::maybe_min_alert(env, bridge, amount, min).await;
+
+    // 2) استئناف JIT — إلا كاين فلوس، عاود الأوردرات الموقوفة على التمويل
+    if amount > 0.0 {
+        let rows = bridge.funding_pick().await?;
+        for row in rows {
+            let id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
+            if id <= 0 {
+                continue;
+            }
+            match crate::fulfill::fulfill_order(env, bridge, id).await {
+                crate::fulfill::Outcome::Booked(number) => {
+                    crate::events::info(env, ev::REGULAR_BOOKED, "funding arrived — JIT resume booked", json!({ "orderId": id, "cjOrder": number })).await;
+                }
+                crate::fulfill::Outcome::AlreadyBooked => {}
+                crate::fulfill::Outcome::Deferred(reason) => {
+                    crate::events::warn(env, ev::CJ_FUNDING_NEEDED, "resume attempt deferred again", json!({ "orderId": id, "reason": reason })).await;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Walk the `reconcile_pick` pool (orders with cj_order_number, no tracking,

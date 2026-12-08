@@ -29,6 +29,8 @@ pub mod types {
     pub const CJ_MAKEUP_EVENT: &str = "CJ_MAKEUP_EVENT";
     pub const CJ_WALLET_TX: &str = "CJ_WALLET_TX";
     pub const CJ_WALLET_MIN_ALERT: &str = "CJ_WALLET_MIN_ALERT";
+    /// CJ wallet فارغ/ما كافيش — الحجز موقف على التمويل (JIT) · resume أوتوماتيكي
+    pub const CJ_FUNDING_NEEDED: &str = "CJ_FUNDING_NEEDED";
     pub const CJ_STOCK_GATE: &str = "CJ_STOCK_GATE";
     // gates & probes
     pub const PAYMENT_GATE_DB: &str = "payment_gate_db";
