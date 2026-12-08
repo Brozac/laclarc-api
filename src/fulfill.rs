@@ -440,16 +440,25 @@ async fn confirm_email(env: &Env, order: &Value, order_id: i64, cj: &str) {
         return; // crypto pre-payment orders may have empty email — silent skip
     }
     let name = order.get("customer_name").and_then(Value::as_str).unwrap_or("Valued Customer");
+    // LC-YYYY-NNNNN الموحد (طلب المالك 2026-12-08) — نفس الرقم اللي فالموقع/track-order،
+    // fallback: #id (طلبات قديمة بلا order_number)
+    let order_no = order
+        .get("order_number")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("#{}", order_id));
     let html = format!(
         "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
 <h2 style=\"color:{};\">Your order is confirmed</h2>\
-<p>Good news {}, your order <strong>#{}</strong> has been paid and booked with our supplier \
+<p>Good news {}, your order <strong>{}</strong> has been paid and booked with our supplier \
 (reference <strong>{}</strong>) and is being prepared.</p>\
 <p>We will email you the tracking number as soon as it ships.</p>\
 <p>Thank you for shopping with Laclarc!</p></div>",
         crate::email::SERENE_PRIMARY,
         crate::email::escape(name),
-        order_id,
+        crate::email::escape(&order_no),
         crate::email::escape(cj)
     );
     match crate::email::send(env, &to, "Your Laclarc order is confirmed", &html).await {

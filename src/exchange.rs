@@ -381,9 +381,23 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
             let _ = bridge.booked(order_id, &cj_order, &chosen_id, &chosen_title).await;
             crate::events::info(&env, crate::events::types::REGULAR_BOOKED, "CJ replacement booked", json!({ "orderId": order_id, "cj_order": cj_order })).await;
 
-            // customer confirmation (Serene template)
+            // customer confirmation (Serene template) — LC-YYYY-NNNNN الموحد
+            // (طلب المالك 2026-12-08) — fallback: id رقمي
             let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("Valued Customer");
-            let (subject, html) = crate::email::replacement_confirmed(name, &order_id.to_string(), &chosen_title);
+            let order_no = bridge
+                .capi_ctx(order_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|c| {
+                    c.get("order_number")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| order_id.to_string());
+            let (subject, html) = crate::email::replacement_confirmed(name, &order_no, &chosen_title);
             let to = record.get("customer_email").and_then(Value::as_str).unwrap_or(crate::email::DEFAULT_FROM);
             match crate::email::send(&env, to, &subject, &html).await {
                 Ok(()) => crate::events::info(&env, crate::events::types::EMAIL_CONFIRM, "replacement confirmation sent", json!({ "orderId": order_id })).await,

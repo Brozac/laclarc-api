@@ -49,36 +49,38 @@ fn track_span(track: &str) -> String {
 }
 
 // ── Template 1 — replacement confirmed ──────────────────────────────────────
-// subject: "Your Laclarc replacement is booked … order #{id}"
-pub fn replacement_confirmed(name: &str, order_id: &str, item_title: &str) -> (String, String) {
-    let subject = format!("Your Laclarc replacement is booked — order #{order_id}");
+// subject: "Your Laclarc replacement is booked … order {LC-YYYY-NNNNN | id}"
+// order_ref كيجي بلا # — LC-2026-00091 ولا STORE-n ولا رقمي (من المعيد)
+pub fn replacement_confirmed(name: &str, order_ref: &str, item_title: &str) -> (String, String) {
+    let subject = format!("Your Laclarc replacement is booked — order {}", order_ref);
     let html = format!(
         "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
 <h2 style=\"color:{SERENE_PRIMARY};\">Your replacement is confirmed</h2>\
-<p>Good news {}, your replacement<strong> {} </strong>for order <strong>#{}</strong> has been booked \
+<p>Good news {}, your replacement<strong> {} </strong>for order <strong>{}</strong> has been booked \
 with our supplier and is being prepared.</p>\
 <p>We will email you the tracking number as soon as it ships.</p>\
 <p>Thank you for shopping with Laclarc!</p></div>",
         escape(name),
         escape(item_title),
-        escape(order_id)
+        escape(order_ref)
     );
     (subject, html)
 }
 
 // ── Template 2 — shipped ────────────────────────────────────────────────────
-// subject: "Your Laclarc order #{id} has shipped! Tracking: {track}"
-pub fn shipped(first_name: &str, order_id: &str, track: &str) -> (String, String) {
-    let subject = format!("Your Laclarc order #{order_id} has shipped! Tracking: {track}");
+// subject: "Your Laclarc order {LC-YYYY-NNNNN} has shipped! Tracking: {track}"
+// order_ref كيجي بلا # — LC-YYYY-NNNNN (preferred) ولا STORE-n (fallback)
+pub fn shipped(first_name: &str, order_ref: &str, track: &str) -> (String, String) {
+    let subject = format!("Your Laclarc order {} has shipped! Tracking: {}", order_ref, track);
     let html = format!(
         "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
 <h2 style=\"color:{SERENE_PRIMARY};\">Great news {}, your order is on its way!</h2>\
-<p>Order <strong>#{}</strong> has been shipped.</p>\
+<p>Order <strong>{}</strong> has been shipped.</p>\
 {}<strong>Tracking number:</strong> {}</p>\
 <p>You can follow your parcel anytime with this number.</p>\
 <p>Thank you for shopping with Laclarc!</p></div>",
         escape(first_name),
-        escape(order_id),
+        escape(order_ref),
         info_box(""),
         track_span(track)
     );
@@ -86,20 +88,20 @@ pub fn shipped(first_name: &str, order_id: &str, track: &str) -> (String, String
 }
 
 // ── Template 3 — tracking number changed ────────────────────────────────────
-// subject: "Tracking update for your Laclarc order #{id} … new tracking number"
-pub fn tracking_changed(name: &str, order_id: &str, old_track: &str, new_track: &str) -> (String, String) {
-    let subject = format!("Tracking update for your Laclarc order #{order_id}: new tracking number");
+// subject: "Tracking update for your Laclarc order {LC-YYYY-NNNNN} … new tracking number"
+pub fn tracking_changed(name: &str, order_ref: &str, old_track: &str, new_track: &str) -> (String, String) {
+    let subject = format!("Tracking update for your Laclarc order {}: new tracking number", order_ref);
     let html = format!(
         "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
 <h2 style=\"color:{SERENE_PRIMARY};\">Heads up {}, your tracking number changed</h2>\
-<p>Your order <strong>#{}</strong> was re-shipped by our supplier, so the tracking number has been updated.</p>\
+<p>Your order <strong>{}</strong> was re-shipped by our supplier, so the tracking number has been updated.</p>\
 <p style=\"background:{SERENE_BG};border:1px solid {SERENE_LINE};border-radius:8px;padding:12px;\">\
 <strong>Old number (no longer moving):</strong> {}\
 <br><strong>New tracking number:</strong> {}</p>\
 <p>Please use the new number above to follow your parcel. Sorry for any confusion {}, your order is on its way!</p>\
 <p>Thank you for shopping with Laclarc!</p></div>",
         escape(name),
-        escape(order_id),
+        escape(order_ref),
         escape(old_track),
         track_span(new_track),
         escape(name)
@@ -108,17 +110,17 @@ pub fn tracking_changed(name: &str, order_id: &str, old_track: &str, new_track: 
 }
 
 // ── Review invite (no palette tokens in the production module either) ───────
-pub fn review_invite(name: &str, order_id: &str) -> (String, String) {
+pub fn review_invite(name: &str, order_ref: &str) -> (String, String) {
     let display = if name.trim().is_empty() { "Valued Customer" } else { name };
-    let subject = format!("How was your Laclarc order #{order_id}?");
+    let subject = format!("How was your Laclarc order {}?", order_ref);
     let html = format!(
         "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
 <h2 style=\"color:{SERENE_PRIMARY};\">Hi {}, how did we do?</h2>\
-<p>Your Laclarc order <strong>#{}</strong> has been delivered. We would love to hear about it.</p>\
+<p>Your Laclarc order <strong>{}</strong> has been delivered. We would love to hear about it.</p>\
 <p>Your review helps other shoppers and helps us keep the service sharp.</p>\
 <p>Thank you for shopping with Laclarc!</p></div>",
         escape(display),
-        escape(order_id)
+        escape(order_ref)
     );
     (subject, html)
 }
