@@ -46,7 +46,7 @@ pub async fn token(env: &Env) -> Result<String> {
     }
 
     // 2) cross-isolate hit (bridge KV — مين يسبق يدير mint، البقية كيقراو)
-    let bridge = Bridge::from_env(env).ok();
+    let bridge = crate::bridge::Bridge::from_env(env).ok();
     if let Some(b) = &bridge {
         if let Ok(Some(v)) = b.get(KV_TOKEN_KEY).await {
             let token = v.get("token").and_then(Value::as_str).unwrap_or_default().to_string();
