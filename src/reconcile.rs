@@ -96,8 +96,17 @@ async fn advance_shipped(
     let ctx = bridge.capi_ctx(order_id).await.ok().flatten();
     let (customer_email, first_name) = customer_identity(&ctx);
     let order_ref = crate::extract_cj_number::parent_order_number(order_id);
+    // LC-YYYY-NNNNN الموحد (طلب المالك 2026-12-08) — fallback: STORE-ref
+    let order_no = ctx
+        .as_ref()
+        .and_then(|c| c.get("order_number"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| order_ref.clone());
 
-    let (subject, html) = crate::email::shipped(&first_name, &order_ref, track);
+    let (subject, html) = crate::email::shipped(&first_name, &order_no, track);
     match crate::email::send(env, &customer_email, &subject, &html).await {
         Ok(()) => crate::events::info(env, ev::EMAIL_CONFIRM, "reconcile shipped email", json!({ "orderId": order_id, "carrier": carrier, "via": "reconcile" })).await,
         Err(e) => crate::events::warn(env, ev::EMAIL_FAILED, &e.to_string(), json!({ "orderId": order_id })).await,
