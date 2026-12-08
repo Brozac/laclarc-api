@@ -86,16 +86,10 @@ pub fn now_secs() -> f64 {
 /// Wall-clock sleep — CJ account QPS is **1 request/second** (2026-12-09
 /// discovery: parallel cron phases + parallel calls → 1600200 everywhere) and
 /// the shared Workers egress IP adds its own 10/s limit. Wall-clock, not CPU —
-/// safe inside Workers. Used between CJ calls/phases.
+/// safe inside Workers. worker::Delay is native to worker 0.9.0
+/// (js-sys setTimeout plumbing = E0603/E0432/E0599 in this toolchain).
 pub async fn sleep_ms(ms: u64) {
-    let p = js_sys::Promise::new(&mut |resolve, _| {
-        let global = js_sys::global();
-        if let Ok(f) = js_sys::Reflect::get(&global, &js_sys::JsValue::from_str("setTimeout")) {
-            let f = js_sys::Function::from(f);
-            let _ = f.call2(&global, &resolve, &js_sys::JsValue::from_f64(ms as f64));
-        }
-    });
-    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+    worker::Delay::from(std::time::Duration::from_millis(ms)).await;
 }
 
 /// Constant-time equality for secret comparisons.
