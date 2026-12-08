@@ -17,9 +17,11 @@
 //!   3. status gate — paid/processing/completed/fulfilled only
 //!   4. payment gate — Stripe session re-probe when `stripe_session_id`
 //!      exists (crypto/manual are verified by their own flows before the flip)
-//!   5. CJ createOrderV3 (V2 fallback) with the shared number-walk
+//!   5. CJ createOrderV3 (V2 fallback) with the shared number-walk — payType
+//!      chosen by funding mode (4.5): balance > 0 → 2 (pay from wallet, full
+//!      JIT) · balance ≤ 0 → 3 (create UNPAID — owner settles with card)
 //!   6. success → `regular_booked` (D1: cj_order_number + paid→processing)
-//!      + customer confirmation email
+//!      + customer confirmation email (+ owner settlement email when UNPAID)
 //!      failure → `regular_defer` (D1 audit row) + admin email on hard failures
 //!
 //! Cron safety net: `sweep()` runs on the */15 tick — picks paid orders older
@@ -178,16 +180,17 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
         return Outcome::Deferred("items_missing".into());
     }
 
-    // 4.5) funding gate — CJ wallet (2026-12-09): خاوي = وقّف قبل ما نجيبو
-    //      لوما CJ (فشل صامت → defer عام 24h). فشل القراءة = fail-open.
-    let balance_known = match cj_balance(env).await {
-        Some(b) if b <= 0.0 => {
-            crate::events::critical(env, ev::CJ_FUNDING_NEEDED, "CJ wallet empty — booking paused (JIT funding)", json!({ "orderId": order_id, "balance": b })).await;
-            funding_email(env, bridge, order_id, &order, Some(b), "").await;
-            defer(env, bridge, order_id, "cj_insufficient_balance").await;
-            return Outcome::Deferred("cj_insufficient_balance".into());
-        }
-        other => other, // رصيد > 0 ولا probe فاشل — كمّل المسار العادي
+    // 4.5) funding mode (2026-12-09 — قرار المالك): الرصيد ما بقاش كيحدد «واش
+    //      كنحجزو» — كيحدد «كيفاش كنحجزو». wallet خاوي = الطلب كيتسجل فـ CJ
+    //      غير مسدد (payType=3 — docs 1.2 «仅创建订单») كيتجمع فـ My CJ →
+    //      Orders → Awaiting payment والمالك كيسويه بالبطاقة. رصيد > 0 =
+    //      payType=2 (أداء من المحفظة فالإنشاء — JIT كامل). فشل القراءة =
+    //      payType=2 — CJ كيرفض الرصيد الناقص بوضوح والـ payType=3 fallback
+    //      تحت (cj_adopt/create) كيغطيها بلا فقدان الطلب.
+    let balance_known = cj_balance(env).await;
+    let pay_type = match balance_known {
+        Some(b) if b <= 0.0 => 3,
+        _ => 2,
     };
 
     let name = order.get("customer_name").and_then(Value::as_str).unwrap_or("customer");
@@ -200,6 +203,8 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
         .unwrap_or(order_id);
 
     let mut booked: Option<String> = None;
+    let mut booked_unpaid = pay_type == 3;
+    let mut cj_amount: Option<f64> = None;
     let mut last_error = String::new();
 
     // 4.6) freight — `logisticName` إجباري فـ createOrderV3 (docs 1.2/1.3):
@@ -231,20 +236,16 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
         if attempt as u32 > crate::extract_cj_number::NUMBER_WALK_CAP {
             break;
         }
-        let payload = build_cj_order(env, &ship, name, phone, &items, n, &logistic);
+        let payload = build_cj_order(env, &ship, name, phone, &items, n, &logistic, pay_type);
         match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload).await {
             Ok(data) => {
-                let cj = data
-                    .get("orderId")
-                    .or_else(|| data.get("cjOrderId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                let cj = extract_cj_id(&data);
                 crate::extract_cj_number::record_bump(bridge, base, attempt as u32, "").await;
                 if cj.is_empty() {
                     last_error = "cj response had no orderId".into();
                     break;
                 }
+                cj_amount = cj_amount_of(&data);
                 booked = Some(cj);
                 break;
             }
@@ -254,15 +255,54 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
                     crate::extract_cj_number::record_bump(bridge, base, attempt as u32 + 1, &last_error).await;
                     continue; // duplicate orderNumber → next candidate
                 }
+                // funding fallback (2026-12-09): payType=2 ترفض الرصيد الناقص —
+                // CJ ممكن يكون خلق الطلب قبل ما يفشل الأداء → تبناه (cj_adopt)،
+                // وإلا ما كانش → عاود أنشئو غير مسدد (payType=3) بنفس الرقم.
+                // عمرو ما نقفزو لرقم آخر قبل التبنّي — خطر طلب مزدوج.
+                if is_funding_error(&last_error) && pay_type != 3 {
+                    match cj_adopt(env, &crate::extract_cj_number::parent_order_number(n)).await {
+                        Some((cj, amount)) => {
+                            cj_amount = amount;
+                            booked = Some(cj);
+                            booked_unpaid = true;
+                            break;
+                        }
+                        None => {
+                            let payload3 = build_cj_order(env, &ship, name, phone, &items, n, &logistic, 3);
+                            match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload3).await {
+                                Ok(data3) => {
+                                    let cj3 = extract_cj_id(&data3);
+                                    if !cj3.is_empty() {
+                                        crate::extract_cj_number::record_bump(bridge, base, attempt as u32, "").await;
+                                        cj_amount = cj_amount_of(&data3);
+                                        booked = Some(cj3);
+                                        booked_unpaid = true;
+                                        break;
+                                    }
+                                    last_error = "payType=3 retry: cj response had no orderId".into();
+                                }
+                                Err(e3) => {
+                                    last_error = e3.to_string();
+                                    if last_error.contains("exist") || last_error.contains("duplicate") || last_error.contains("already") {
+                                        if let Some((cj, amount)) = cj_adopt(env, &crate::extract_cj_number::parent_order_number(n)).await {
+                                            cj_amount = amount;
+                                            booked = Some(cj);
+                                            booked_unpaid = true;
+                                            break;
+                                        }
+                                        crate::extract_cj_number::record_bump(bridge, base, attempt as u32 + 1, &last_error).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if last_error.contains("logisticsMiss") || last_error.contains("interceptOrderReasons") {
                     if let Ok(data2) = crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV2", &payload).await {
-                        let cj = data2
-                            .get("orderId")
-                            .or_else(|| data2.get("cjOrderId"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
+                        let cj = extract_cj_id(&data2);
                         if !cj.is_empty() {
+                            cj_amount = cj_amount_of(&data2);
                             booked = Some(cj);
                             break;
                         }
@@ -284,14 +324,22 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
                 notify_admin_hard(env, order_id, "CJ booked but D1 mark failed", &format!("cj={cj}: {e}")).await;
                 return Outcome::Deferred("book_mark_failed".into());
             }
-            crate::events::info(env, ev::REGULAR_BOOKED, "CJ order booked", json!({ "orderId": order_id, "cj_order": cj })).await;
+            crate::events::info(env, ev::REGULAR_BOOKED, &format!("CJ order booked (payType={pay_type})",), json!({ "orderId": order_id, "cj_order": cj, "amount": cj_amount, "unpaid": booked_unpaid })).await;
+            if booked_unpaid {
+                // غير مسدد فـ CJ — المالك كيسويه بالبطاقة (نموذج 2026-12-09)
+                let order_ref = order.get("order_number").and_then(Value::as_str).unwrap_or("#");
+                let store_total = order.get("total").and_then(Value::as_f64).unwrap_or(0.0);
+                crate::events::warn(env, ev::CJ_FUNDING_NEEDED, "CJ order created UNPAID (payType=3) — owner settles with card", json!({ "orderId": order_id, "cj_order": cj, "amount": cj_amount, "balance": balance_known })).await;
+                settlement_email(env, bridge, order_id, order_ref, store_total, &cj, cj_amount, balance_known).await;
+            }
             confirm_email(env, &order, order_id, &cj).await;
             Outcome::Booked(cj)
         }
         None => {
             if is_funding_error(&last_error) {
-                // رصيد جزئي ولا رفض CJ ديال التمويل — مسار سريع (20د) ماشي 24h
-                crate::events::critical(env, ev::CJ_FUNDING_NEEDED, "CJ wallet insufficient — booking paused (JIT funding)", json!({ "orderId": order_id, "balance": balance_known, "cjError": last_error })).await;
+                // آخر سطر دفاع: حتى payType=3 (غير إنشاء) ترفض بمشكل تمويل —
+                // وقفة سريعة (20د) مع إيميل؛ ما خلقنا والو فـ CJ.
+                crate::events::critical(env, ev::CJ_FUNDING_NEEDED, "CJ wallet insufficient — even UNPAID create refused — booking paused", json!({ "orderId": order_id, "balance": balance_known, "cjError": last_error })).await;
                 funding_email(env, bridge, order_id, &order, balance_known, &last_error).await;
                 defer(env, bridge, order_id, "cj_insufficient_balance").await;
                 Outcome::Deferred("cj_insufficient_balance".into())
@@ -331,15 +379,115 @@ async fn cj_balance(env: &Env) -> Option<f64> {
 /// Classification of a CJ create failure — funding problems get a fast retry
 /// loop (20 min) instead of the generic 24h defer, so a top-up resumes
 /// booking automatically (JIT).
-fn is_funding_error(last_error: &str) -> bool {
+pub fn is_funding_error(last_error: &str) -> bool {
     let s = last_error.to_lowercase();
     s.contains("insufficient") || s.contains("balance")
 }
 
-/// Owner email — the ONE manual step in the whole crypto JIT loop: top up the
-/// CJ wallet (Bybit Card / PayPal / Wire — CJ accepts no crypto directly, and
-/// the Bybit Card has no spending API on either side). Booking then resumes
-/// automatically within ≤15 min — no other action needed. Sent ONCE per order.
+/// CJ response helpers (shared with exchange.rs) ─────────────────────────────
+
+/// CJ create/adopt response → the CJ order reference (orderId | cjOrderId).
+pub fn extract_cj_id(data: &Value) -> String {
+    data.get("orderId")
+        .or_else(|| data.get("cjOrderId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// BigDecimal-as-string-tolerant float (CJ returns "89.99" or 89.99).
+fn as_f64_flex(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(num) => num.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// CJ create/detail response → payable amount (actualPayment → orderAmount).
+pub fn cj_amount_of(data: &Value) -> Option<f64> {
+    ["actualPayment", "orderAmount"]
+        .iter()
+        .find_map(|k| data.get(*k).and_then(as_f64_flex).filter(|a| *a > 0.0))
+}
+
+/// Adopt an already-created CJ order after a payType=2 balance refusal — CJ
+/// runs create-then-balance-pay inside payType=2, so the refusal can leave an
+/// UNPAID order behind under OUR orderNumber. getOrderDetail accepts the client
+/// order id (docs 1.7) — find it and reuse; never duplicate it.
+pub async fn cj_adopt(env: &Env, order_number: &str) -> Option<(String, Option<f64>)> {
+    let order = crate::cj_fetch::cj_get(
+        env,
+        crate::cj_fetch::CJ_BASE,
+        "/shopping/order/getOrderDetail",
+        &format!("orderId={order_number}"),
+    )
+    .await
+    .ok()?;
+    let id = extract_cj_id(&order);
+    if id.trim().is_empty() {
+        return None;
+    }
+    Some((id, cj_amount_of(&order)))
+}
+
+/// Owner email — the NORMAL funding mode since 2026-12-09 (قرار المالك): the
+/// CJ wallet is empty, so paid orders are created at CJ WITHOUT payment
+/// (payType=3) and pile up in his settlement list; he settles them with his
+/// card. Fired ONCE per order (shared FUNDING_ALERT flag with funding_email).
+pub async fn settlement_email(
+    env: &Env,
+    bridge: &Bridge,
+    order_id: i64,
+    order_ref: &str,
+    store_total: f64,
+    cj: &str,
+    amount: Option<f64>,
+    balance: Option<f64>,
+) {
+    let flag = format!("{}/{}", crate::bridge::keys::FUNDING_ALERT, order_id);
+    if bridge.get(&flag).await.ok().flatten().is_some() {
+        return; // سبق نبضن لنفس الطلب — الحدث فالـ KV كافي
+    }
+    let _ = bridge.put(&flag, &json!({ "at": crate::config::now_secs() as u64 })).await;
+    let bal = match balance {
+        Some(b) => format!("${:.2}", b),
+        None => "unknown".to_string(),
+    };
+    let cj_amt = amount
+        .map(|a| format!("${:.2}", a))
+        .unwrap_or_else(|| "see CJ".to_string());
+    let subject = format!("[Laclarc] CJ order UNPAID — settle {order_ref} ({cj_amt} at CJ)");
+    let html = format!(
+        "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
+<h2>CJ order booked UNPAID — needs settlement</h2>\
+<p>Paid order <strong>{}</strong> (#{} · ${:.2} collected) is now <strong>booked at CJ</strong> \
+(reference <strong>{}</strong> · CJ amount <strong>{}</strong>). The CJ wallet was <strong>{}</strong>, \
+so the order was created WITHOUT payment (payType=3) and is waiting in your settlement list.</p>\
+<p><strong>Settle it (≈1 minute):</strong> My CJ → \
+<a href=\"https://www.cjdropshipping.com/mine/dropshipping/orderList?orderType=3&childType=1\">Orders → Awaiting payment</a> → \
+select the order → <strong>Pay</strong> with your <strong>card</strong>. The card pays ORDERS fine — \
+it is the Wallet <em>top-up</em> page that rejects cards (it only offers WorldFirst / Payoneer / Wire from $2,000).</p>\
+<p><strong>Optional — full auto-pay:</strong> top up the CJ wallet via Payoneer / WorldFirst / Wire \
+(≥$2,000 earns a 2–3% bonus). Once the balance lands, the system books <em>and pays</em> new orders \
+automatically (payType=2) and resumes anything paused within 15 minutes.</p>\
+<p>The customer was already confirmed — nothing else is pending on the store side.</p>\
+<p style=\"color:#888;\">Visible in Admin → events as CJ_FUNDING_NEEDED (warning) · CJ_UNPAID_BOOKING_V1</p></div>",
+        crate::email::escape(order_ref),
+        order_id,
+        store_total,
+        crate::email::escape(cj),
+        crate::email::escape(&cj_amt),
+        bal
+    );
+    let _ = crate::email::notify_admin(env, &subject, &html).await;
+}
+
+/// Owner email — LAST-RESORT funding pause (rare since settlement mode): even
+/// the UNPAID create (payType=3) was refused. Wallet top-up reality (owner
+/// screenshot 2026-12-09): the CJ Wallet top-up page accepts ONLY WorldFirst /
+/// Payoneer / Wire (min $2,000, 2–3% bonus) — NOT cards, NOT crypto. Sent ONCE
+/// per order (shared FUNDING_ALERT flag with settlement_email).
 async fn funding_email(
     env: &Env,
     bridge: &Bridge,
@@ -358,7 +506,7 @@ async fn funding_email(
         Some(b) => format!("${:.2}", b),
         None => "unknown".to_string(),
     };
-    let subject = format!("[Laclarc] CJ funding needed — {order_ref} paused (wallet {bal})");
+    let subject = format!("[Laclarc] CJ booking paused — {order_ref} (wallet {bal}, UNPAID create refused)");
     let err_block = if cj_error.trim().is_empty() {
         String::new()
     } else {
@@ -369,14 +517,16 @@ async fn funding_email(
     };
     let html = format!(
         "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;\">\
-<h2>CJ wallet needs funding</h2>\
-<p>Paid order <strong>{}</strong> (#{} · ${:.2}) is waiting — the CJ wallet balance is <strong>{}</strong>, \
-too low to book it.</p>\
-<p><strong>The only step (≈1 minute):</strong> My CJ → Finance → Wallet → <strong>Top up</strong> — \
-pay with your <strong>Bybit Card</strong> (saved as a card payment method) or PayPal / Wire.</p>\
+<h2>CJ booking paused — even the UNPAID create was refused</h2>\
+<p>Paid order <strong>{}</strong> (#{} · ${:.2}) could NOT be booked at CJ — the CJ wallet balance is \
+<strong>{}</strong> and CJ refused even the create-without-payment attempt (payType=3). \
+The money is safe on the store side; nothing reached CJ.</p>\
+<p><strong>Fix (≈1 minute):</strong> top up the CJ wallet — the top-up page accepts \
+<strong>WorldFirst / Payoneer / Wire</strong> (min $2,000; 2–3% bonus from $2,000). Cards and crypto are \
+NOT accepted on that page (the card pays ORDERS, not the wallet).</p>\
 <p>After the top-up <strong>nothing else is needed</strong>: the system sees the balance within ≤15 minutes \
 and books the order automatically (JIT resume).</p>\
-{}<p style=\"color:#888;\">This pause is visible in Admin → events as CJ_FUNDING_NEEDED / REGULAR_DEFERRED.</p></div>",
+{}<p style=\"color:#888;\">Visible in Admin → events as CJ_FUNDING_NEEDED / REGULAR_DEFERRED.</p></div>",
         crate::email::escape(order_ref),
         order_id,
         order.get("total").and_then(Value::as_f64).unwrap_or(0.0),
@@ -521,9 +671,10 @@ fn parse_items(v: Option<&Value>) -> Vec<Value> {
 /// storeLineItemId · `platforms`) was the legacy v1 form — CJ answered
 /// 1600300 "body required / correctly typed fields". Per current docs:
 /// string address · `products[]` (vid+quantity+storeLineItemId per line) ·
-/// required `logisticName` · `payType: 2` (pay from wallet while creating) ·
+/// required `logisticName` · `payType` 2=pay-from-wallet-while-creating (docs
+/// 1.2) · 3=create-only/UNPAID («仅创建订单» — owner settles with card) ·
 /// `platform: "Api"` · shopLogisticsType 2 (API orders can't use 1/3).
-fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Value], n: i64, logistic: &str) -> Value {
+fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Value], n: i64, logistic: &str, pay_type: i64) -> Value {
     let get = |k: &str| ship.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let country = get("country");
     let country_name_str = country_name(&country).unwrap_or("United States").to_string();
@@ -544,7 +695,7 @@ fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Val
         "shippingPhone": phone,
         "shippingCustomerName": name,
         "logisticName": logistic,
-        "payType": 2,
+        "payType": pay_type,
         "shopLogisticsType": 2,
         "orderFlow": 1,
         "platform": "Api",

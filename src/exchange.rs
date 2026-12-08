@@ -348,15 +348,26 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
         return;
     }
     let base = record.get("base_number").and_then(Value::as_i64).unwrap_or(order_id);
+    // funding mode (2026-12-09 — قرار المالك، نفس منطق fulfill.rs):
+    // رصيد خاوي = payType 3 (غير مسدد — كيتجمع فليستة التسوية والمالك كيسويه
+    // بالبطاقة) · رصيد > 0 = payType 2 (أداء من المحفظة فالإنشاء — JIT كامل).
+    let balance_known = crate::cj_fetch::balance_cached(&env).await;
+    let pay_type = match balance_known {
+        Some(b) if b <= 0.0 => 3,
+        _ => 2,
+    };
     let mut booked: Option<Value> = None;
+    let mut booked_unpaid = pay_type == 3;
+    let mut cj_amount: Option<f64> = None;
     let mut last_error = String::new();
     for (attempt, n) in crate::extract_cj_number::walk(base).enumerate() {
         if attempt as u32 > crate::extract_cj_number::NUMBER_WALK_CAP {
             break;
         }
-        let payload = build_cj_order(&env, &record, &vid, n, &logistic);
+        let payload = build_cj_order(&env, &record, &vid, n, &logistic, pay_type);
         match crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload).await {
             Ok(data) => {
+                cj_amount = crate::fulfill::cj_amount_of(&data);
                 booked = Some(data);
                 crate::extract_cj_number::record_bump(&bridge, base, attempt as u32, "").await;
                 break;
@@ -368,9 +379,35 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
                     crate::extract_cj_number::record_bump(&bridge, base, attempt as u32 + 1, &last_error).await;
                     continue;
                 }
+                // funding fallback (2026-12-09): payType=2 ترفض الرصيد — تبنّي
+                // الطلب إلا CJ خلقو، وإلا إنشاء غير مسدد بنفس الرقم (بلا قفز).
+                if crate::fulfill::is_funding_error(&last_error) && pay_type != 3 {
+                    match crate::fulfill::cj_adopt(&env, &crate::extract_cj_number::parent_order_number(n)).await {
+                        Some((cj, amount)) => {
+                            cj_amount = amount;
+                            booked = Some(json!({ "orderId": cj, "adopted": true }));
+                            booked_unpaid = true;
+                            break;
+                        }
+                        None => {
+                            let payload3 = build_cj_order(&env, &record, &vid, n, &logistic, 3);
+                            if let Ok(data3) = crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload3).await {
+                                let cj3 = crate::fulfill::extract_cj_id(&data3);
+                                if !cj3.is_empty() {
+                                    cj_amount = crate::fulfill::cj_amount_of(&data3);
+                                    booked = Some(data3);
+                                    booked_unpaid = true;
+                                    break;
+                                }
+                                last_error = "payType=3 retry: cj response had no orderId".into();
+                            }
+                        }
+                    }
+                }
                 // V3 shape rejected → try V2 once with the same number
                 if last_error.contains("logisticsMiss") || last_error.contains("interceptOrderReasons") {
                     if let Ok(data2) = crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV2", &payload).await {
+                        cj_amount = crate::fulfill::cj_amount_of(&data2);
                         booked = Some(data2);
                         break;
                     }
@@ -382,12 +419,7 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
 
     match booked {
         Some(data) => {
-            let cj_order = data
-                .get("orderId")
-                .or_else(|| data.get("cjOrderId"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            let cj_order = crate::fulfill::extract_cj_id(&data);
             let mut updated = record.clone();
             updated["status"] = json!("processing");
             updated["cj_order_number"] = json!(cj_order);
@@ -396,11 +428,9 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
             // keeps tracking reconcile + admin panel in the same source of truth
             let chosen_title = chosen_title_of(&record, &bridge).await;
             let _ = bridge.booked(order_id, &cj_order, &chosen_id, &chosen_title).await;
-            crate::events::info(&env, crate::events::types::REGULAR_BOOKED, "CJ replacement booked", json!({ "orderId": order_id, "cj_order": cj_order })).await;
-
-            // customer confirmation (Serene template) — LC-YYYY-NNNNN الموحد
-            // (طلب المالك 2026-12-08) — fallback: id رقمي
-            let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("Valued Customer");
+            crate::events::info(&env, crate::events::types::REGULAR_BOOKED, &format!("CJ replacement booked (payType={pay_type})"), json!({ "orderId": order_id, "cj_order": cj_order, "amount": cj_amount, "unpaid": booked_unpaid })).await;
+            // order_no first (LC-YYYY-NNNNN الموحد) — settlement email + customer
+            // confirmation both use it
             let order_no = bridge
                 .capi_ctx(order_id)
                 .await
@@ -414,6 +444,15 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| order_id.to_string());
+            if booked_unpaid {
+                // غير مسدد فـ CJ — المالك كيسويه بالبطاقة (نموذج 2026-12-09)
+                crate::events::warn(&env, crate::events::types::CJ_FUNDING_NEEDED, "CJ replacement created UNPAID (payType=3) — owner settles with card", json!({ "orderId": order_id, "cj_order": cj_order, "amount": cj_amount, "balance": balance_known })).await;
+                crate::fulfill::settlement_email(&env, &bridge, order_id, &order_no, 0.0, &cj_order, cj_amount, balance_known).await;
+            }
+
+            // customer confirmation (Serene template) — LC-YYYY-NNNNN الموحد
+            // (طلب المالك 2026-12-08) — fallback: id رقمي
+            let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("Valued Customer");
             let (subject, html) = crate::email::replacement_confirmed(name, &order_no, &chosen_title);
             let to = record.get("customer_email").and_then(Value::as_str).unwrap_or(crate::email::DEFAULT_FROM);
             match crate::email::send(&env, to, &subject, &html).await {
@@ -422,9 +461,14 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
             }
         }
         None => {
+            let reason = if crate::fulfill::is_funding_error(&last_error) {
+                "cj_insufficient_balance" // حتى إنشاء غير مسدد ترفض — آخر سطر دفاع
+            } else {
+                "cj_create_failed"
+            };
             crate::events::critical(&env, crate::events::types::CJ_CONTEXT, "cj_create_failed", json!({ "orderId": order_id, "lastError": last_error })).await;
             let _ = bridge
-                .exchange_defer(order_id, &chosen_id, "", "cj_create_failed", json!({ "lastError": last_error }))
+                .exchange_defer(order_id, &chosen_id, "", reason, json!({ "lastError": last_error }))
                 .await;
             let html = format!(
                 "<h2>Exchange booking deferred</h2><p>Order <b>#{order_id}</b>: CJ create failed.</p><pre>{}</pre>",
@@ -445,7 +489,7 @@ async fn chosen_title_of(record: &Value, bridge: &bridge::Bridge) -> String {
 
 /// CJ createOrderV3 payload — shipping fallbacks from the constant pool:
 /// `1234567890` phone, `10001` zip, `United States` country, `CN` origin.
-fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str) -> Value {
+fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str, pay_type: i64) -> Value {
     let phone = record.get("customer_phone").and_then(Value::as_str).unwrap_or("1234567890");
     let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("customer");
     let city = record.get("customer_city").and_then(Value::as_str).unwrap_or("");
@@ -454,7 +498,7 @@ fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str) 
     let line2 = record.get("address2").and_then(Value::as_str).unwrap_or("");
     let zip = record.get("postal_code").and_then(Value::as_str).unwrap_or("10001");
     let sandbox = crate::sandbox_flag::is_sandbox(env);
-    // V3 contract (2026-12-09): عنوان string · products[] · logisticName · payType 2
+    // V3 contract (2026-12-09): عنوان string · products[] · logisticName · payType 2=أداء فالإنشاء · 3=غير مسدد
     let addr = if line2.trim().is_empty() { line1.trim().to_string() } else { format!("{} {}", line1.trim(), line2.trim()) };
     json!({
         "orderNumber": crate::extract_cj_number::parent_order_number(n),
@@ -470,7 +514,7 @@ fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str) 
         "shippingPhone": phone,
         "shippingCustomerName": name,
         "logisticName": logistic,
-        "payType": 2,
+        "payType": pay_type,
         "shopLogisticsType": record.get("shopLogisticsType").cloned().unwrap_or(json!(2)),
         "orderFlow": record.get("orderFlow").cloned().unwrap_or(json!(1)),
         "platform": "Api",
