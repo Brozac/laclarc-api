@@ -253,8 +253,10 @@ fn content_id_of(ctx: &Value) -> String {
 
 /// Makeup-bill verification (P0-27): list CJ makeup bills, compare with the
 /// bridge ledger (`CJ_MAKEUP_EVENT`), surface VERIFIED / PAID / CANCELED.
+/// 🩹 CJ-AUTH (2026-12-09): كان cj_get (GET) → 16900202 "Request method 'GET'
+/// not supported" (كيتكّاش غير دابا حيت الـ auth كانت ميتة قبله) — docs 9.2: POST.
 async fn verify_makeup_bills(env: &Env, bridge: &bridge::Bridge) -> Result<()> {
-    let data = crate::cj_fetch::cj_get(env, crate::cj_fetch::CJ_BASE, "/shopping/makeup/list", "pageNum=1&pageSize=50").await?;
+    let data = crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/makeup/list", &json!({ "pageNum": 1, "pageSize": 50 })).await?;
     let rows = data
         .get("data")
         .or_else(|| data.get("list"))

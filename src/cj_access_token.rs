@@ -60,12 +60,39 @@ pub async fn token(env: &Env) -> Result<String> {
         }
     }
 
-    // 3) mint — apiKey mode (openId ما بقاش مطلوب)
+    // 3) mint — apiKey mode (openId ما بقاش مطلوب) · resilient على QPS 1/s:
+    //    فالتشغيلة الباردة (deploy جديد / TTL 2h خوا) عدة isolates كيطلبو
+    //    التوكن فنفس الثانية → 1600200. على كل 429: نعاود نقرا الـ KV (الـ
+    //    isolate الفائز غالباً كتبو) وملي ما كاينش → mint إضافي (حد 3).
     let api_key = crate::cj_fetch::require_api_key(env)?;
     let body = json!({ "apiKey": api_key });
-    let data = crate::cj_fetch::cj_post_open(env, crate::cj_fetch::CJ_BASE, TOKEN_PATH, &body)
-        .await
-        .map_err(|e| Error::RustError(format!("cj_auth_failed: {e}")))?;
+    let mut attempts = 0u8;
+    let data = loop {
+        attempts += 1;
+        let res = crate::cj_fetch::cj_post_open(env, crate::cj_fetch::CJ_BASE, TOKEN_PATH, &body).await;
+        match res {
+            Ok(d) => break Ok(d),
+            Err(e) if e.to_string().contains("1600200") => {
+                if let Some(b) = &bridge {
+                    if let Ok(Some(v)) = b.get(KV_TOKEN_KEY).await {
+                        let tok = v.get("token").and_then(Value::as_str).unwrap_or_default().to_string();
+                        let exp = v.get("expires_at").and_then(Value::as_f64).unwrap_or(0.0);
+                        if !tok.is_empty() && exp > crate::config::now_secs() + SAFETY_MARGIN_SECS {
+                            CACHE.with(|c| {
+                                *c.borrow_mut() = Some(Cached { token: tok.clone(), expires_at: exp });
+                            });
+                            return Ok(tok);
+                        }
+                    }
+                }
+                if attempts >= 3 {
+                    break Err(e); // 3 محاولات 429 — خلّي التشغيلة الجاية تكمل
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let data = data.map_err(|e| Error::RustError(format!("cj_auth_failed: {e}")))?;
 
     let access = data
         .get("accessToken")
