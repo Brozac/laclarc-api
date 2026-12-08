@@ -14,7 +14,6 @@
 //! carries openId; the stored secret is simply unused).
 
 use serde_json::{json, Value};
-use wasm_bindgen::{wasm_bindgen, JsValue};
 use worker::*;
 
 // 🔧 CJ-AUTH-2 (2026-12-09): mint QPS 1/s — العاصفة الباردة (deploy جديد / انتهاء
@@ -22,21 +21,8 @@ use worker::*;
 //    time/1second` → cj_auth_failed → cj_balance fail-open → createOrder فشل →
 //    defer عام 24h بلا فايدة. الحل: retry مع backoff + إعادة قراءة الكاش المشترك
 //    بعد كل انتظار (isolate آخر يمكن سخّنو فالوساطة).
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_name = setTimeout)]
-    fn js_set_timeout(callback: &js_sys::Function, ms: f64);
-}
-
 async fn delay_ms(ms: u64) {
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-        let resolve = resolve.clone();
-        let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-            let _ = resolve.call0(&JsValue::NULL);
-        });
-        js_set_timeout(&js_sys::Function::unchecked_from_js(cb), ms as f64);
-    });
-    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    worker::Delay::from(std::time::Duration::from_millis(ms)).await;
 }
 
 const TOKEN_PATH: &str = "/authentication/getAccessToken";
