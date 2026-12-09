@@ -1,0 +1,54 @@
+name: bump-catalog-kv
+# Raw KV write to edgecache:catalog_version (NEXT_INC_CACHE_KV namespace).
+# Dispatch-only — never runs on push. Busts the worker-html-cache layer after
+# frontend deploys (protocol: bump KV *after* deploy completes -> verify MISS).
+# Uses plain CF REST (curl) instead of wrangler to avoid CLI syntax drift.
+# The version value is not a secret (a cache-buster tag) and is printed.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New catalog_version value (e.g. 20261210-pixel-unify-1)"
+        required: true
+        type: string
+
+env:
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: 7867230ae4d4bd94c4b38de6326d9dfd
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: resolve NEXT_INC_CACHE_KV namespace id
+        id: ns
+        run: |
+          curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces?per_page=100" > /tmp/ns.json
+          NS=$(python3 - <<'PY'
+import json
+d = json.load(open('/tmp/ns.json'))
+assert d.get('success'), d
+print(next(n['id'] for n in d['result'] if n['title'].endswith('NEXT_INC_CACHE_KV')))
+PY
+          )
+          echo "id=$NS" >> "$GITHUB_OUTPUT"
+      - name: write edgecache:catalog_version
+        env:
+          NS: ${{ steps.ns.outputs.id }}
+          VAL: ${{ inputs.version }}
+        run: |
+          CODE=$(curl -sS -o /tmp/put.json -w '%{http_code}' -X PUT \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces/$NS/values/edgecache%3Acatalog_version" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Content-Type: text/plain" \
+            --data-binary "$VAL")
+          echo "PUT http_code=$CODE"; cat /tmp/put.json; echo
+          test "$CODE" = "200"
+      - name: read back (verify)
+        env:
+          NS: ${{ steps.ns.outputs.id }}
+        run: |
+          curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces/$NS/values/edgecache%3Acatalog_version"
+          echo
