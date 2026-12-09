@@ -25,13 +25,8 @@ jobs:
         run: |
           curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
             "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces?per_page=100" > /tmp/ns.json
-          NS=$(python3 - <<'PY'
-import json
-d = json.load(open('/tmp/ns.json'))
-assert d.get('success'), d
-print(next(n['id'] for n in d['result'] if n['title'].endswith('NEXT_INC_CACHE_KV')))
-PY
-          )
+          NS=$(python3 -c "import json;d=json.load(open('/tmp/ns.json'));assert d.get('success'),d;print(next(n['id'] for n in d['result'] if n['title'].endswith('NEXT_INC_CACHE_KV')))")
+          echo "namespace id resolved: $NS"
           echo "id=$NS" >> "$GITHUB_OUTPUT"
       - name: write edgecache:catalog_version
         env:
