@@ -194,7 +194,26 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
     };
 
     let name = order.get("customer_name").and_then(Value::as_str).unwrap_or("customer");
-    let phone = order.get("customer_phone").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("1234567890");
+    // ✋ audit 2026-12-11 — التيليفون إجباري لـ CJ: الكاريير كيعيّط للزبون للتسليم.
+    // بلا تيليفون = defer مرئي + إيميل للأدمن (ما كنفبركوش رقم وهمي — فشل
+    // تيليصين مضمون والزبون ما كيتوصلش بطلبو). Stripe phone_number_collection
+    // مفعّل + فورم crypto v2 كيجمعو — الغياب اليوم استثناء نادر يستاهل تدخل يدوي.
+    let phone = order
+        .get("customer_phone")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if phone.is_none() {
+        defer(env, bridge, order_id, "phone_missing").await;
+        notify_admin_hard(
+            env,
+            order_id,
+            "customer phone missing — cannot book at CJ",
+            "orders.customer_phone is empty. CJ carriers need a reachable phone. Fix it in the admin panel, then re-run fulfillment.",
+        ).await;
+        return Outcome::Deferred("phone_missing".into());
+    }
+    let phone = phone.unwrap();
 
     let base = order
         .get("order_number")
@@ -236,7 +255,7 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
         if attempt as u32 > crate::extract_cj_number::NUMBER_WALK_CAP {
             break;
         }
-        let payload = build_cj_order(env, &ship, name, phone, &items, n, &logistic, pay_type);
+        let payload = build_cj_order(env, &ship, name, &phone, &items, n, &logistic, pay_type);
         match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload).await {
             Ok(data) => {
                 let cj = extract_cj_id(&data);
@@ -268,7 +287,7 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
                             break;
                         }
                         None => {
-                            let payload3 = build_cj_order(env, &ship, name, phone, &items, n, &logistic, 3);
+                            let payload3 = build_cj_order(env, &ship, name, &phone, &items, n, &logistic, 3);
                             match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload3).await {
                                 Ok(data3) => {
                                     let cj3 = extract_cj_id(&data3);
@@ -691,7 +710,7 @@ fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Val
         "shippingCounty": "",
         "shippingAddress": addr,
         "shippingAddress2": line2,
-        "shippingZip": if get("postal_code").is_empty() { "10001".to_string() } else { get("postal_code") },
+        "shippingZip": if get("postal_code").is_empty() { "00000".to_string() } else { get("postal_code") },
         "shippingPhone": phone,
         "shippingCustomerName": name,
         "logisticName": logistic,

@@ -356,6 +356,19 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
         Some(b) if b <= 0.0 => 3,
         _ => 2,
     };
+    // ✋ audit 2026-12-11 — نفس بوابة fulfill.rs: التيليفون إجباري لـ CJ.
+    // بلا تيليفون = defer مرئي (ما كنفبركوش رقم وهمي) — المالك كيتصلح من
+    // الأدمن والـ sweep/الدخول اليدوي كيعاودو المحاولة.
+    let phone_raw = record
+        .get("customer_phone")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if phone_raw.is_empty() {
+        let _ = bridge.exchange_defer(order_id, &chosen_id, "", "phone_missing", json!({ "phase": "customer_data" })).await;
+        crate::events::warn(&env, crate::events::types::CJ_CONTEXT, "exchange phone missing", json!({ "orderId": order_id })).await;
+        return;
+    }
     let mut booked: Option<Value> = None;
     let mut booked_unpaid = pay_type == 3;
     let mut cj_amount: Option<f64> = None;
@@ -487,16 +500,17 @@ async fn chosen_title_of(record: &Value, bridge: &bridge::Bridge) -> String {
     "your replacement".to_string()
 }
 
-/// CJ createOrderV3 payload — shipping fallbacks from the constant pool:
-/// `1234567890` phone, `10001` zip, `United States` country, `CN` origin.
+/// CJ createOrderV3 payload — audit 2026-12-11: بلا قيم مفبركة. التيليفون
+/// مضمون ببوابة phone_raw فوق (defer phone_missing) · zip ناقص = '00000'
+/// (placeholder محايد) · البلد ديال الطلب الأصلي (التبادل داخل نفس البلد).
 fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str, pay_type: i64) -> Value {
-    let phone = record.get("customer_phone").and_then(Value::as_str).unwrap_or("1234567890");
+    let phone = record.get("customer_phone").and_then(Value::as_str).unwrap_or("");
     let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("customer");
     let city = record.get("customer_city").and_then(Value::as_str).unwrap_or("");
     let state = record.get("state").and_then(Value::as_str).unwrap_or("");
     let line1 = record.get("address1").and_then(Value::as_str).unwrap_or("");
     let line2 = record.get("address2").and_then(Value::as_str).unwrap_or("");
-    let zip = record.get("postal_code").and_then(Value::as_str).unwrap_or("10001");
+    let zip = record.get("postal_code").and_then(Value::as_str).unwrap_or("00000");
     let sandbox = crate::sandbox_flag::is_sandbox(env);
     // V3 contract (2026-12-09): عنوان string · products[] · logisticName · payType 2=أداء فالإنشاء · 3=غير مسدد
     let addr = if line2.trim().is_empty() { line1.trim().to_string() } else { format!("{} {}", line1.trim(), line2.trim()) };
