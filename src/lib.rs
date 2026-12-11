@@ -66,6 +66,14 @@ async fn route(req: Request, env: &Env, path: &str, method: Method) -> Result<Re
         return cf_alert::entry(req, env).await;
     }
 
+    // ── heartbeat ping (public liveness probe; backs the CF alert self-probe) ──
+    if path == "/api/heartbeat" {
+        if method != Method::Get {
+            return config::json_error(404, "Not found");
+        }
+        return cf_alert::heartbeat_ping().await;
+    }
+
     // ── CJ webhook (public, signature-gated) ──
     if path == "/api/cj-webhook" {
         if method != Method::Post {
