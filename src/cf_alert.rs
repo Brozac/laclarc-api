@@ -5,12 +5,13 @@
 //! rate limit (30/min per ip+ua) → secret configured (`CF_ALERT_WEBHOOK_SECRET`
 //! worker secret) → shared key from query `?key=` or header `x-cf-alert-key`,
 //! constant-time compared → CF_ALERT event in `system_events` + raw copy in
-//! phasec_kv → health probes (frontend `laclarc.com/` + backend self
-//! `/api/heartbeat`, with timings) → admin email (Brevo) → 200 JSON so
-//! Cloudflare marks the delivery healthy.
+//! phasec_kv → health probe (frontend `laclarc.com/`, with timing) → admin
+//! email (Brevo) → 200 JSON so Cloudflare marks the delivery healthy.
 //!
-//! `GET /api/heartbeat` (same module) is the public liveness ping — it backs
-//! the backend self-probe and doubles as an external monitor target.
+//! `GET /api/heartbeat` (same module) is a public liveness ping — an external
+//! monitor target. NOTE: the worker must NOT self-fetch rpc.laclarc.com via
+//! the public URL — same-worker hostname fetches are edge-rejected (522 in
+//! ~20 ms); running at all IS the backend liveness proof.
 //!
 //! The alert envelope is parsed best-effort — Cloudflare has tweaked field
 //! names across the notifications API generations (`alertType`/`alert_type`,
@@ -25,7 +26,6 @@ use crate::config;
 use crate::events::types as ev;
 
 const SITE: &str = "https://laclarc.com";
-const SELF_URL: &str = "https://rpc.laclarc.com/api/heartbeat";
 
 // ── in-memory rate limiter (per isolate) — alerts are rare, abuse must bounce ──
 const RATE_WINDOW_MS: u64 = 60_000;
@@ -121,8 +121,8 @@ async fn probe_url(target: &str) -> (i32, u64, String) {
     (code, ms, note)
 }
 
-/// Public liveness ping — `GET /api/heartbeat`. Backs the backend self-probe
-/// and doubles as an external monitor target.
+/// Public liveness ping — `GET /api/heartbeat`. External monitor target only
+/// (self-fetch of rpc.laclarc.com from inside the worker is edge-rejected).
 pub async fn heartbeat_ping() -> Result<Response> {
     Response::from_json(&json!({
         "ok": true,
@@ -215,10 +215,10 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
             .await;
     }
 
-    // 5) health probes — did the site actually break? (frontend + backend self)
+    // 5) health probe — did the site actually break? (backend liveness is
+    //    implicit: this handler IS running on laclarc-api)
     let (code, fe_ms, note) = probe_url(SITE).await;
-    let (be_code, be_ms, _be_note) = probe_url(SELF_URL).await;
-    let probe_bad = code != 200 || !(200..300).contains(&be_code);
+    let probe_bad = code != 200;
 
     // 6) admin email — the formatted push notification with probe context
     let subject = format!(
@@ -233,7 +233,6 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
          <tr><td style=\"background:#f3f4f6\"><b>Policy</b></td><td>{}</td></tr>\
          <tr><td style=\"background:#f3f4f6\"><b>When</b></td><td>{}</td></tr>\
          <tr><td style=\"background:#f3f4f6\"><b>Site probe</b></td><td>HTTP {} — {} ({} ms)</td></tr>\
-         <tr><td style=\"background:#f3f4f6\"><b>Backend self-probe</b></td><td>HTTP {} ({} ms)</td></tr>\
          </table>\
          <p><b>Description:</b> {}</p>\
          <p style=\"color:#6b7280;font-size:12px\">Raw payload (excerpt): <code>{}</code></p>\
@@ -245,8 +244,6 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
         code,
         esc(&note),
         fe_ms,
-        be_code,
-        be_ms,
         esc(&desc),
         esc(&raw_excerpt),
     );
@@ -258,6 +255,5 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
         "alertType": alert_type,
         "policy": policy,
         "siteProbe": { "code": code, "note": note, "ms": fe_ms },
-        "backendProbe": { "code": be_code, "ms": be_ms },
     }))
 }
