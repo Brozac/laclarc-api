@@ -12,6 +12,7 @@
 mod admin;
 mod bridge;
 mod capi;
+mod cf_alert;
 mod cj_access_token;
 mod cj_fetch;
 mod cj_logistics;
@@ -57,6 +58,14 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 }
 
 async fn route(req: Request, env: &Env, path: &str, method: Method) -> Result<Response> {
+    // ── Cloudflare Notifications webhook (public, secret-key gated) ──
+    if path == "/webhooks/cloudflare" {
+        if method != Method::Post {
+            return config::json_error(404, "Not found");
+        }
+        return cf_alert::entry(req, env).await;
+    }
+
     // ── CJ webhook (public, signature-gated) ──
     if path == "/api/cj-webhook" {
         if method != Method::Post {

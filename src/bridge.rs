@@ -55,6 +55,7 @@ pub mod keys {
     pub const FUNDING_ALERT: &str = "CJ_FUNDING_ALERT";
     pub const CAPI_SECOND_SHOT: &str = "CAPI_SECOND_SHOT";
     pub const CATALOG: &str = "WEBHOOK_CATALOG";
+    pub const CF_ALERT: &str = "CF_ALERT";
 }
 
 pub struct Bridge {

@@ -72,6 +72,9 @@ pub mod types {
     pub const WEBHOOK_TRACK_REPLACE_REJECTED: &str = "WEBHOOK_TRACK_REPLACE_REJECTED";
     pub const WEBHOOK_MAKEUP_FORGED: &str = "WEBHOOK_MAKEUP_FORGED";
     pub const TRACK_REPLACE: &str = "track_replace";
+    // cloudflare notifications webhook (/webhooks/cloudflare)
+    pub const CF_ALERT: &str = "CF_ALERT";
+    pub const CF_ALERT_REJECTED: &str = "CF_ALERT_REJECTED";
 }
 
 /// Fire-and-forget event log — failures are swallowed on purpose (observability
