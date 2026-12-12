@@ -1,0 +1,71 @@
+name: bump-catalog-kv
+# Raw KV write to edgecache:catalog_version (NEXT_INC_CACHE_KV namespace).
+# Dispatch-only — never runs on push. Busts the worker-html-cache layer after
+# frontend deploys (protocol: bump KV *after* deploy completes -> verify MISS).
+# Uses plain CF REST (curl) instead of wrangler to avoid CLI syntax drift.
+# The version value is not a secret (a cache-buster tag) and is printed.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New catalog_version value (e.g. 20261210-pixel-unify-1)"
+        required: true
+        type: string
+      purge_zone:
+        description: "Also purge the laclarc.com zone edge cache (purge_everything)"
+        type: boolean
+        default: false
+
+env:
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: 7867230ae4d4bd94c4b38de6326d9dfd
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: resolve NEXT_INC_CACHE_KV namespace id
+        id: ns
+        run: |
+          curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces?per_page=100" > /tmp/ns.json
+          NS=$(python3 -c "import json;d=json.load(open('/tmp/ns.json'));assert d.get('success'),d;print(next(n['id'] for n in d['result'] if n['title'].endswith('NEXT_INC_CACHE_KV')))")
+          echo "namespace id resolved: $NS"
+          echo "id=$NS" >> "$GITHUB_OUTPUT"
+      - name: write edgecache:catalog_version
+        env:
+          NS: ${{ steps.ns.outputs.id }}
+          VAL: ${{ inputs.version }}
+        run: |
+          CODE=$(curl -sS -o /tmp/put.json -w '%{http_code}' -X PUT \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces/$NS/values/edgecache%3Acatalog_version" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Content-Type: text/plain" \
+            --data-binary "$VAL")
+          echo "PUT http_code=$CODE"; cat /tmp/put.json; echo
+          test "$CODE" = "200"
+      - name: read back (verify)
+        env:
+          NS: ${{ steps.ns.outputs.id }}
+        run: |
+          curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces/$NS/values/edgecache%3Acatalog_version"
+          echo
+
+  purge:
+    runs-on: ubuntu-latest
+    needs: bump
+    if: ${{ inputs.purge_zone }}
+    steps:
+      - name: purge laclarc.com zone edge cache (purge_everything)
+        run: |
+          ZID=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/zones?name=laclarc.com" \
+            | python3 -c "import json,sys;d=json.load(sys.stdin);assert d.get('success'),d;print(d['result'][0]['id'])")
+          CODE=$(curl -sS -o /tmp/purge.json -w '%{http_code}' -X POST \
+            "https://api.cloudflare.com/client/v4/zones/$ZID/purge_cache" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data '{"purge_everything":true}')
+          echo "PURGE http_code=$CODE"; cat /tmp/purge.json; echo
+          test "$CODE" = "200"
