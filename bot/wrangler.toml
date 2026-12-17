@@ -1,0 +1,26 @@
+name = "laclarc-bot"
+account_id = "7867230ae4d4bd94c4b38de6326d9dfd"
+main = "src/worker.js"
+compatibility_date = "2026-11-12"
+workers_dev = true
+preview_urls = false
+
+# Durable bot state: event dedupe (24h) + conversation history (45min TTL)
+[[kv_namespaces]]
+binding = "STATE"
+id = "216d773ffce9411bb2cd624db179f81a"
+
+# Secrets (FB_APP_SECRET, FB_PAGE_ACCESS_TOKEN, FB_PAGE_ID, FB_VERIFY_TOKEN,
+# optional GEMINI_API_KEY / GEMINI_MODEL, ANTHROPIC_API_KEY / CLAUDE_MODEL)
+# live in the Cloudflare dashboard — never in this file. wrangler deploy
+# preserves existing secret bindings that are not declared here.
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
