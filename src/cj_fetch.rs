@@ -106,11 +106,40 @@ async fn send_and_parse(env: &Env, req: Request) -> Result<Value> {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        crate::events::warn(
+        // 🆕 [F116] تصنيف الأكواد الحساسة (أوديت البورطال 12-24 — P0-4): بدل
+        // "CJ API error" العام، الحساسين كيتسجلو بأحداث خاصة + severity أعلى
+        // + إرشاد الإصلاح المباشر فالملخص.
+        let (event_type, severity, hint): (&str, &str, &str) = match code {
+            // 1600014 — API suspended (30 يوم بلا معاملات): self-service، بلا تيكيه
+            1600014 => (
+                crate::events::types::CJ_API_SUSPENDED,
+                crate::events::SEV_CRITICAL,
+                "reactivate: My CJ -> API page -> reactivation (فوري — لا التوكن ولا re-auth كيصلحوها)",
+            ),
+            // 16900500 — نقاط اليوم سالو: التعويض كل دقيقة Total/1440
+            16900500 => (
+                crate::events::types::CJ_POINTS_EXHAUSTED,
+                crate::events::SEV_WARNING,
+                "points depleted — replenished every minute (Total/1440)؛ قلل الاستدعاءات ولا زيد المعاملات",
+            ),
+            // 1600201 — quota المستوى
+            1600201 => (
+                crate::events::types::CJ_QUOTA_LIMIT,
+                crate::events::SEV_WARNING,
+                "quota limit للوصول هادا — خفف الـ QPS ولا ترقى المستوى",
+            ),
+            _ => (crate::events::types::CJ_CONTEXT, crate::events::SEV_WARNING, ""),
+        };
+        crate::events::log(
             env,
-            crate::events::types::CJ_CONTEXT,
-            &format!(" CJ API error (status: {code}) {message}"),
-            serde_json::json!({ "status": status, "code": code }),
+            event_type,
+            severity,
+            &if hint.is_empty() {
+                format!(" CJ API error (status: {code}) {message}")
+            } else {
+                format!(" CJ API error (status: {code}) {message} — {hint}")
+            },
+            serde_json::json!({ "status": status, "code": code, "message": message }),
         )
         .await;
         return Err(Error::RustError(format!(" CJ API error (status: {code}) {message}")));

@@ -35,7 +35,7 @@ mod wallet;
 use worker::*;
 
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let url = req.url()?;
     let path = url.path().to_string();
     let method = req.method();
@@ -48,7 +48,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
     let allowed_origin = config::allow_origin(&env, origin.as_deref());
 
-    let responded = route(req, &env, &path, method).await;
+    let responded = route(req, &env, &path, method, &ctx).await;
     let mut resp = match responded {
         Ok(r) => r,
         Err(e) => config::json_error(500, &format!("INTERNAL SERVER ERROR: {e}"))?,
@@ -57,7 +57,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     Ok(resp)
 }
 
-async fn route(req: Request, env: &Env, path: &str, method: Method) -> Result<Response> {
+async fn route(req: Request, env: &Env, path: &str, method: Method, ctx: &Context) -> Result<Response> {
     // ── Cloudflare Notifications webhook (public, secret-key gated) ──
     if path == "/webhooks/cloudflare" {
         if method != Method::Post {
@@ -74,12 +74,12 @@ async fn route(req: Request, env: &Env, path: &str, method: Method) -> Result<Re
         return cf_alert::heartbeat_ping().await;
     }
 
-    // ── CJ webhook (public, signature-gated) ──
+    // ── CJ webhook (public, signature-gated) — 🆕 [F116] ctx.wait_until: ack فوري 200، المعالجة فالخلفية ──
     if path == "/api/cj-webhook" {
         if method != Method::Post {
             return config::json_error(404, "Not found");
         }
-        return cj_webhook::entry(req, env).await;
+        return cj_webhook::entry(req, env, ctx).await;
     }
 
     // ── Regular-order fulfillment (X-PhaseC-Key guarded — pb-fulfill contract) ──
