@@ -29,6 +29,7 @@ mod heartbeat;
 mod jwt;
 mod reconcile;
 mod sandbox_flag;
+mod settlement_digest;
 mod stripe;
 mod wallet;
 
@@ -133,6 +134,12 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         // review invites (daily 10:00 UTC)
         "0 10 * * *" => {
             ctx.wait_until(reconcile::review_invites(env.clone()));
+        }
+        // CJ settlement digest (daily 08:00 UTC = 09:00 الجزائر) — ONE rollup
+        // email of the Awaiting-payment orders (owner settles by card;
+        // empty list = silent, only an info event)
+        "0 8 * * *" => {
+            ctx.wait_until(settlement_digest::run(env.clone()));
         }
         _ => {}
     }

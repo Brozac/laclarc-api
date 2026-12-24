@@ -66,6 +66,7 @@ pub mod types {
     pub const CJ_API_SUSPENDED: &str = "CJ_API_SUSPENDED"; // 1600014 — reactivation self-service: My CJ → API page
     pub const CJ_POINTS_EXHAUSTED: &str = "CJ_POINTS_EXHAUSTED"; // 16900500 — التعويض كل دقيقة Total/1440
     pub const CJ_QUOTA_LIMIT: &str = "CJ_QUOTA_LIMIT"; // 1600201 — quota المستوى
+    pub const CJ_SETTLEMENT_DIGEST: &str = "CJ_SETTLEMENT_DIGEST"; // daily rollup of Awaiting-payment (owner card settlement)
     pub const WEBHOOK_UNHANDLED: &str = "WEBHOOK_UNHANDLED";
     pub const WEBHOOK_CATALOG: &str = "WEBHOOK_CATALOG";
     pub const WEBHOOK_ORDER_UNKNOWN_STATUS: &str = "WEBHOOK_ORDER_UNKNOWN_STATUS";
