@@ -351,6 +351,8 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
     // funding mode (2026-12-09 — قرار المالك، نفس منطق fulfill.rs):
     // رصيد خاوي = payType 3 (غير مسدد — كيتجمع فليستة التسوية والمالك كيسويه
     // بالبطاقة) · رصيد > 0 = payType 2 (أداء من المحفظة فالإنشاء — JIT كامل).
+    // ⚠️ CJ 2026-12-13: payType=2 ولّى عبر createOrderV2 — V3 كيتجاهل payType
+    // رسمياً ("the value is ignored") ونفس السبب ديال fulfill.rs.
     let balance_known = crate::cj_fetch::balance_cached(&env).await;
     let pay_type = match balance_known {
         Some(b) if b <= 0.0 => 3,
@@ -378,7 +380,9 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
             break;
         }
         let payload = build_cj_order(&env, &record, &vid, n, &logistic, pay_type);
-        match crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload).await {
+        // CJ 2026-12-13: payType=2 → createOrderV2 · payType=3 → createOrderV3
+        let create_url = if pay_type == 2 { "/shopping/order/createOrderV2" } else { "/shopping/order/createOrderV3" };
+        match crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, create_url, &payload).await {
             Ok(data) => {
                 cj_amount = crate::fulfill::cj_amount_of(&data);
                 booked = Some(data);
@@ -417,8 +421,12 @@ pub async fn booking_deferred_phasec(env: Env, order_id: i64) {
                         }
                     }
                 }
-                // V3 shape rejected → try V2 once with the same number
-                if last_error.contains("logisticsMiss") || last_error.contains("interceptOrderReasons") {
+                // shape-rejection fallback: غير فمسار UNPAID (payType=3) —
+                // فمسار payType=2 ممنوع النقاش الصامت لغير مسدد (V3 كيتجاهل
+                // payType) → defer مرئي (fail-visible) — نفس منطق fulfill.rs.
+                if pay_type != 2
+                    && (last_error.contains("logisticsMiss") || last_error.contains("interceptOrderReasons"))
+                {
                     if let Ok(data2) = crate::cj_fetch::cj_post(&env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV2", &payload).await {
                         cj_amount = crate::fulfill::cj_amount_of(&data2);
                         booked = Some(data2);
@@ -500,9 +508,11 @@ async fn chosen_title_of(record: &Value, bridge: &bridge::Bridge) -> String {
     "your replacement".to_string()
 }
 
-/// CJ createOrderV3 payload — audit 2026-12-11: بلا قيم مفبركة. التيليفون
+/// CJ create-order payload — audit 2026-12-11: بلا قيم مفبركة. التيليفون
 /// مضمون ببوابة phone_raw فوق (defer phone_missing) · zip ناقص = '00000'
 /// (placeholder محايد) · البلد ديال الطلب الأصلي (التبادل داخل نفس البلد).
+/// payType=2 كيمشي عبر createOrderV2 (CJ 2026-12-13 — V3 كيتجاهل payType) ·
+/// payType=3 عبر createOrderV3 (create-only).
 fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str, pay_type: i64) -> Value {
     let phone = record.get("customer_phone").and_then(Value::as_str).unwrap_or("");
     let name = record.get("customer_name").and_then(Value::as_str).unwrap_or("customer");
@@ -512,7 +522,7 @@ fn build_cj_order(env: &Env, record: &Value, vid: &str, n: i64, logistic: &str, 
     let line2 = record.get("address2").and_then(Value::as_str).unwrap_or("");
     let zip = record.get("postal_code").and_then(Value::as_str).unwrap_or("00000");
     let sandbox = crate::sandbox_flag::is_sandbox(env);
-    // V3 contract (2026-12-09): عنوان string · products[] · logisticName · payType 2=أداء فالإنشاء · 3=غير مسدد
+    // contract (2026-12-09): عنوان string · products[] · logisticName · payType 2=أداء فالإنشاء عبر V2 (CJ 2026-12-13) · 3=غير مسدد عبر V3
     let addr = if line2.trim().is_empty() { line1.trim().to_string() } else { format!("{} {}", line1.trim(), line2.trim()) };
     json!({
         "orderNumber": crate::extract_cj_number::parent_order_number(n),

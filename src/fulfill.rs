@@ -17,9 +17,11 @@
 //!   3. status gate — paid/processing/completed/fulfilled only
 //!   4. payment gate — Stripe session re-probe when `stripe_session_id`
 //!      exists (crypto/manual are verified by their own flows before the flip)
-//!   5. CJ createOrderV3 (V2 fallback) with the shared number-walk — payType
-//!      chosen by funding mode (4.5): balance > 0 → 2 (pay from wallet, full
-//!      JIT) · balance ≤ 0 → 3 (create UNPAID — owner settles with card)
+//!   5. CJ create with the shared number-walk — payType chosen by funding mode
+//!      (4.5): balance > 0 → 2 = wallet-pay at creation, riding createOrderV2
+//!      (CJ 2026-12-13: V3 ignores payType — official fix "use Create Order V2
+//!      with payType=2 instead") · balance ≤ 0 → 3 on createOrderV3 (create
+//!      UNPAID — owner settles with card)
 //!   6. success → `regular_booked` (D1: cj_order_number + paid→processing)
 //!      + customer confirmation email (+ owner settlement email when UNPAID)
 //!      failure → `regular_defer` (D1 audit row) + admin email on hard failures
@@ -187,6 +189,12 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
     //      payType=2 (أداء من المحفظة فالإنشاء — JIT كامل). فشل القراءة =
     //      payType=2 — CJ كيرفض الرصيد الناقص بوضوح والـ payType=3 fallback
     //      تحت (cj_adopt/create) كيغطيها بلا فقدان الطلب.
+    //      ⚠️ CJ 2026-12-13: createOrderV3 ولا create-only رسمياً — كيتجاهل
+    //      payType كامل ("it does not read payType (the value is ignored;
+    //      payType=2 does not deduct your balance)") والأداء من المحفظة
+    //      فالإنشاء تنقل رسمياً لـ createOrderV2: "To pay with balance while
+    //      creating the order, use 1.1 Create Order V2 with payType=2
+    //      instead". علاش payType=2 كيمشي عبر V2 تحت، وpayType=3 بقى على V3.
     let balance_known = cj_balance(env).await;
     let pay_type = match balance_known {
         Some(b) if b <= 0.0 => 3,
@@ -256,7 +264,10 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
             break;
         }
         let payload = build_cj_order(env, &ship, name, &phone, &items, n, &logistic, pay_type);
-        match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV3", &payload).await {
+        // CJ 2026-12-13: payType=2 → createOrderV2 (V3 ما بقاش كيقرا payType)
+        // payType=3 → createOrderV3 (create-only — العقد الرسمي الحالي)
+        let create_url = if pay_type == 2 { "/shopping/order/createOrderV2" } else { "/shopping/order/createOrderV3" };
+        match crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, create_url, &payload).await {
             Ok(data) => {
                 let cj = extract_cj_id(&data);
                 crate::extract_cj_number::record_bump(bridge, base, attempt as u32, "").await;
@@ -317,7 +328,13 @@ pub(crate) async fn fulfill_order(env: &Env, bridge: &Bridge, order_id: i64) -> 
                         }
                     }
                 }
-                if last_error.contains("logisticsMiss") || last_error.contains("interceptOrderReasons") {
+                // shape-rejection fallback: غير فمسار UNPAID (payType=3) —
+                // الجوج endpoints هنا = إنشاء بلا أداء. فمسار payType=2 ممنوع
+                // النقاش الصامت: V3 كيتجاهل payType (2026-12-13) → كيخلق غير
+                // مسدد بلا ما يبان → defer مرئي أحسن (fail-visible).
+                if pay_type != 2
+                    && (last_error.contains("logisticsMiss") || last_error.contains("interceptOrderReasons"))
+                {
                     if let Ok(data2) = crate::cj_fetch::cj_post(env, crate::cj_fetch::CJ_BASE, "/shopping/order/createOrderV2", &payload).await {
                         let cj = extract_cj_id(&data2);
                         if !cj.is_empty() {
@@ -852,13 +869,15 @@ fn parse_items(v: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// CJ createOrderV3 payload — **V3 contract (2026-12-09 rewrite)**: the old
+/// CJ create-order payload — **contract (2026-12-09 rewrite)**: the old
 /// shape (shippingAddress object · `productQuantity` · top-level
 /// storeLineItemId · `platforms`) was the legacy v1 form — CJ answered
 /// 1600300 "body required / correctly typed fields". Per current docs:
 /// string address · `products[]` (vid+quantity+storeLineItemId per line) ·
-/// required `logisticName` · `payType` 2=pay-from-wallet-while-creating (docs
-/// 1.2) · 3=create-only/UNPAID («仅创建订单» — owner settles with card) ·
+/// required `logisticName` · `payType` 2=wallet-pay — MUST ride
+/// createOrderV2 (CJ 2026-12-13: V3 ignores payType; official fix "use
+/// Create Order V2 with payType=2 instead") · 3=create-only/UNPAID on V3
+/// («仅创建订单» — owner settles with card) ·
 /// `platform: "Api"` · shopLogisticsType 2 (API orders can't use 1/3).
 fn build_cj_order(env: &Env, ship: &Value, name: &str, phone: &str, items: &[Value], n: i64, logistic: &str, pay_type: i64) -> Value {
     let get = |k: &str| ship.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
