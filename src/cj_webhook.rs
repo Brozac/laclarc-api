@@ -42,23 +42,47 @@ fn rate_limit_hit(key: &str) -> bool {
 }
 
 // ── signature ────────────────────────────────────────────────────────────────
-/// Accepted schemes (constant-time compared, hex):
+/// Accepted schemes (constant-time compared):
+///   0. 🆕 [F116] الرسمي CJ (2026-12 docs Webhook): `sign = Base64(HMAC-SHA256(rawBody, openId))`
+///      — مقارنة case-sensitive على البايتات (Base64 حساس للحالة، ماشي hex).
 ///   1. `hex(HMAC-SHA256(body, CJ_WEBHOOK_SECRET))`
 ///   2. `hex(MD5(body + secret))`
 ///   3. `hex(MD5(secret + body))`
-/// Headers checked: `x-cj-signature`, `sign`, `x-cj-secret`.
-fn signature_valid(_env: &Env, secret: &str, body: &str, req: &Request) -> bool {
-    let provided = crate::config::header(req, "x-cj-signature")
-        .or_else(|| crate::config::header(req, "sign"))
-        .unwrap_or_default();
-    let provided = provided.trim().to_ascii_lowercase();
-    if provided.is_empty() {
+/// Headers checked: `sign`, `x-cj-signature` (الرسمي = `sign`).
+fn signature_valid(env: &Env, secret: &str, body: &str, req: &Request) -> bool {
+    // المرفوضات الحية (WEBHOOK_SIGN_REJECTED ×162 يوم 12-24) كانت payloads CJ
+    // حقيقية — CJ ولّى كيصيفطو بالـ scheme الرسمي `sign` (Base64) وكلنا
+    // كنقبلو غير hex/MD5. هاد الـ scheme الجديد هو التصحيح.
+    let provided_raw = crate::config::header(req, "sign")
+        .or_else(|| crate::config::header(req, "x-cj-signature"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if provided_raw.is_empty() {
         return false;
     }
 
-    // 1) HMAC-SHA256(body, secret)
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
+
+    // 0) 🆕 الرسمي: Base64(HMAC-SHA256(rawBody, openId)) — case-sensitive ct compare
+    if let Some(open_id) = crate::config::secret(env, "CJ_OPEN_ID") {
+        use base64::Engine as _;
+        if let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(open_id.as_bytes()) {
+            mac.update(body.as_bytes());
+            let out = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+            if out.len() == provided_raw.len()
+                && crate::config::ct_eq(out.as_bytes(), provided_raw.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+
+    // hex schemes — مقارنة lowercase (hex ماشي حساس للحالة)
+    let provided = provided_raw.to_ascii_lowercase();
+
+    // 1) HMAC-SHA256(body, secret)
     if let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) {
         mac.update(body.as_bytes());
         let out = hex_lower(&mac.finalize().into_bytes());
@@ -88,7 +112,12 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 // ── entry ────────────────────────────────────────────────────────────────────
-pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
+/// 🆕 [F116] عقد CJ الصارم: 200 داخل **3 ثواني** وإلا الرسالة ضاعت للأبد
+/// (بلا retry + auto-close تحت 80% نجاح ساعتين) — المعالجة الثقيلة (probe،
+/// track_history، إيميلات) ولّت فـ `ctx.wait_until` بعد الـ ack الفوري.
+/// الفحصات الأمنية (rate-limit + signature) بقاو متزامنين قبل الـ ack —
+/// ما كنردوش 200 على اللي ما تفحصش.
+pub async fn entry(mut req: Request, env: &Env, ctx: &Context) -> Result<Response> {
     // 1) rate limit
     let ua = crate::config::header(&req, "user-agent").unwrap_or_default();
     let ip = crate::config::header(&req, "cf-connecting-ip").unwrap_or_default();
@@ -107,21 +136,36 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
 
     let raw = req.text().await.unwrap_or_default();
     if !signature_valid(env, &secret, &raw, &req) {
-        crate::events::critical(env, ev::WEBHOOK_SIGN_REJECTED, "CJ MAKEUP rejected (signature missing/invalid)", json!({ "raw": raw.chars().take(120).collect::<String>() })).await;
+        crate::events::critical(env, ev::WEBHOOK_SIGN_REJECTED, "CJ webhook rejected (signature missing/invalid)", json!({ "raw": raw.chars().take(120).collect::<String>() })).await;
         return config::json_error(403, "Forbidden");
     }
 
     let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    crate::events::info(env, ev::WEBHOOK_EVENT, "webhook accepted", json!({
+
+    // 3) 🆕 ack فوري — المعالجة كاملة فالخلفية (wait_until كيبقى حي بعد الرد)
+    let env2 = env.clone();
+    ctx.wait_until(async move {
+        process_webhook(env2, payload).await;
+    });
+    Ok(Response::ok("OK")?)
+}
+
+/// المعالجة الكاملة بعد الـ ack — فشلوها ما كيأثرش على الرد (الرد خرج من زمان).
+async fn process_webhook(env: Env, payload: Value) {
+    let raw = serde_json::to_string(&payload).unwrap_or_default();
+    crate::events::info(&env, ev::WEBHOOK_EVENT, "webhook accepted", json!({
         "messageType": payload.get("messageType").cloned().unwrap_or(json!(null)),
         "messageId": payload.get("messageId").cloned().unwrap_or(json!(null)),
         "raw": raw.chars().take(400).collect::<String>(),
     })).await;
 
-    // 3) bridge: pulse the heartbeat row + keep a raw copy (forensics)
-    let bridge = match bridge::Bridge::from_env(env) {
+    // bridge: pulse the heartbeat row + keep a raw copy (forensics)
+    let bridge = match bridge::Bridge::from_env(&env) {
         Ok(b) => b,
-        Err(e) => return config::json_error(502, &e.to_string()),
+        Err(e) => {
+            crate::events::critical(&env, ev::WEBHOOK_BRIDGE_FAILED, &format!("bridge init failed: {e}"), json!({})).await;
+            return;
+        }
     };
     let topic_hint = payload
         .get("messageType")
@@ -132,7 +176,7 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
     let _ = bridge.heartbeat_put(&topic_hint).await;
     let _ = bridge.put(&format!("{}/{}", keys::CATALOG, crate::config::now_secs() as u64), &json!({ "raw": payload })).await;
 
-    // 4) topic dispatch — params carry the CJ payload, messageType the topic
+    // topic dispatch — params carry the CJ payload, messageType the topic
     let topic = payload
         .get("messageType")
         .or_else(|| payload.get("topic"))
@@ -143,18 +187,16 @@ pub async fn entry(mut req: Request, env: &Env) -> Result<Response> {
     let message_id = payload.get("messageId").and_then(Value::as_str).unwrap_or("").to_string();
 
     let outcome = match topic.as_str() {
-        "ORDER" | "ORDERCHANGE" => handle_order(env, &bridge, &params, &message_id).await,
-        "LOGISTIC" | "TRACKING" => handle_logistics(env, &bridge, &params).await,
-        "MAKEUP" | "MAKEUPBILL" => handle_makeup(env, &bridge, &params).await,
-        "STOCK" => handle_stock(env, &params).await,
+        "ORDER" | "ORDERCHANGE" => handle_order(&env, &bridge, &params, &message_id).await,
+        "LOGISTIC" | "TRACKING" => handle_logistics(&env, &bridge, &params).await,
+        "MAKEUP" | "MAKEUPBILL" => handle_makeup(&env, &bridge, &params).await,
+        "STOCK" => handle_stock(&env, &params).await,
         _ => {
-            crate::events::warn(env, ev::WEBHOOK_UNHANDLED, &format!("topic {topic}"), json!({ "params": params })).await;
+            crate::events::warn(&env, ev::WEBHOOK_UNHANDLED, &format!("topic {topic}"), json!({ "params": params })).await;
             Ok(false)
         }
     };
-
-    // CJ expects a plain 200 (body "OK") so it stops retrying.
-    Ok(Response::ok("OK")?)
+    let _ = outcome; // كل دروب/فشل كيتسجل من داخل الـ handlers بوحدهم
 }
 
 // ── shared lookups ───────────────────────────────────────────────────────────

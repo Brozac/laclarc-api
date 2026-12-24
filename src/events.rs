@@ -62,6 +62,10 @@ pub mod types {
     pub const WEBHOOK_RATE_DROPPED: &str = "WEBHOOK_RATE_DROPPED";
     pub const WEBHOOK_SIGN_REJECTED: &str = "WEBHOOK_SIGN_REJECTED";
     pub const WEBHOOK_SPOOF_REJECTED: &str = "WEBHOOK_SPOOF_REJECTED";
+    // 🆕 [F116] تصنيف أخطاء CJ الحساسة (أوديت البورطال 12-24، P0-4) — بدل "CJ API error" العام
+    pub const CJ_API_SUSPENDED: &str = "CJ_API_SUSPENDED"; // 1600014 — reactivation self-service: My CJ → API page
+    pub const CJ_POINTS_EXHAUSTED: &str = "CJ_POINTS_EXHAUSTED"; // 16900500 — التعويض كل دقيقة Total/1440
+    pub const CJ_QUOTA_LIMIT: &str = "CJ_QUOTA_LIMIT"; // 1600201 — quota المستوى
     pub const WEBHOOK_UNHANDLED: &str = "WEBHOOK_UNHANDLED";
     pub const WEBHOOK_CATALOG: &str = "WEBHOOK_CATALOG";
     pub const WEBHOOK_ORDER_UNKNOWN_STATUS: &str = "WEBHOOK_ORDER_UNKNOWN_STATUS";
