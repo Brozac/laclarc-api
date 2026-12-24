@@ -20,6 +20,7 @@ mod cj_probe;
 mod cj_variant_stock;
 mod cj_webhook;
 mod config;
+mod ebay_publish;
 mod email;
 mod events;
 mod exchange;
@@ -140,6 +141,13 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         // empty list = silent, only an info event)
         "0 8 * * *" => {
             ctx.wait_until(settlement_digest::run(env.clone()));
+        }
+        // eBay publish batch (daily 06:00 UTC = 07:00 الجزائر) — catalog → CJ
+        // publishSync. Standby (info event فقط) حتى يتّفوض متجر eBay فبانل CJ؛
+        // بعد المفوضية الدفعة كتمشي أوتوماتيكياً داخل كوتا eBay (كتفصل على
+        // 0 8 و 0 10 باش ما يتضاربوش مع digest/review ولا مع نقاط CJ).
+        "0 6 * * *" => {
+            ctx.wait_until(ebay_publish::run(env.clone()));
         }
         _ => {}
     }

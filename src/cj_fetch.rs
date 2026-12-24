@@ -93,6 +93,8 @@ pub async fn cj_post_open(env: &Env, base: &str, path: &str, body: &Value) -> Re
 }
 
 /// CJ envelope: `{code, result, message, data}` — `code == 200` (or `result == true`).
+/// 🩹 shop/* endpoints (getShops …) reply `code: 0` + `success: true` — the
+/// success flag is accepted as a third success shape (2026-12-25, eBay publish).
 async fn send_and_parse(env: &Env, req: Request) -> Result<Value> {
     let mut resp = worker::Fetch::Request(req).send().await.map_err(|e| {
         Error::RustError(format!(" CJ API request failed: {e}"))
@@ -100,7 +102,9 @@ async fn send_and_parse(env: &Env, req: Request) -> Result<Value> {
     let status = resp.status_code();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     let code = body.get("code").and_then(Value::as_i64).unwrap_or(status as i64);
-    let ok = code == 200 || body.get("result").and_then(Value::as_bool) == Some(true);
+    let ok = code == 200
+        || body.get("success").and_then(Value::as_bool) == Some(true)
+        || body.get("result").and_then(Value::as_bool) == Some(true);
     if !ok || status >= 400 {
         let message = body
             .get("message")

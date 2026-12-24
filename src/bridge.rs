@@ -411,6 +411,63 @@ impl Bridge {
             .await?;
         Ok(())
     }
+
+    // ── eBay publishing (2026-12-25) — catalog → CJ publishSync pipeline ─────
+
+    /// Top-seller catalog rows still unpublishable-to-eBay (published or
+    /// attempted-within-7-days excluded on the validator side). Rows carry
+    /// truncated `description/images/variants` JSON — enough to build one
+    /// publishSync call, small enough for the bridge payload.
+    pub async fn ebay_candidates(&self, limit: u32, min_price: f64, max_price: f64) -> Result<Vec<Value>> {
+        let v = self
+            .call_action(
+                "ebay_candidates",
+                json!({
+                    "limit": limit,
+                    "minPrice": min_price,
+                    "maxPrice": max_price,
+                }),
+            )
+            .await
+            .map_err(|e| Error::RustError(format!("ebay_candidates failed: {e}")))?;
+        if !Self::ok_flag(&v) {
+            return Err(Error::RustError("ebay_candidates rejected".into()));
+        }
+        Ok(Self::rows_of(&v, "rows"))
+    }
+
+    /// Record one publish attempt (`published` requires the platform URL,
+    /// `failed` carries the CJ error text — truncated by the validator).
+    pub async fn ebay_result(
+        &self,
+        product_id: i64,
+        cj_pid: &str,
+        title: &str,
+        price: f64,
+        url: &str,
+        status: &str,
+        error: &str,
+    ) -> Result<()> {
+        let v = self
+            .call_action(
+                "ebay_result",
+                json!({
+                    "productId": product_id,
+                    "cjProductId": cj_pid,
+                    "title": title,
+                    "price": price,
+                    "url": url,
+                    "status": status,
+                    "error": error,
+                }),
+            )
+            .await
+            .map_err(|e| Error::RustError(format!("ebay_result failed: {e}")))?;
+        if !Self::ok_flag(&v) {
+            return Err(Error::RustError("ebay_result rejected".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Exchange record keys — `/data/r/{orderId}` + chosen_* sub-records (KV).
