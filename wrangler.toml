@@ -23,6 +23,7 @@ head_sampling_rate = 1
 persist = true
 invocation_logs = true
 
-# Production schedules: */15 = heartbeat + CJ reconcile, 0 10 = review invites.
+# Production schedules: */15 = heartbeat + CJ reconcile, 0 10 = review invites,
+# 0 8 = CJ settlement digest (Awaiting-payment rollup email, 09:00 Algiers).
 [triggers]
-crons = ["*/15 * * * *", "0 10 * * *"]
+crons = ["*/15 * * * *", "0 10 * * *", "0 8 * * *"]
