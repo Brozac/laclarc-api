@@ -93,12 +93,30 @@ pub fn makeup_html(
     )
 }
 
+/// The wallet floor — `CJ_WALLET_MIN` env (USD). Defaults to 20.0.
+pub fn min_floor(env: &Env) -> f64 {
+    crate::config::var(env, "CJ_WALLET_MIN")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(20.0)
+}
+
 /// Wallet minimum-balance alert — `[Laclarc] CJ Wallet low: ${balance}`.
+///
+/// Property-checked in `tests/property-models/model-wallet-alert.mjs` (exhaustive): the alert
+/// fires once per under-floor episode and the flag RE-ARMS on recovery — the
+/// previous shape never cleared `CJ_WALLET_MIN_ALERT`, so exactly one alert
+/// would ever fire (and the fn was never wired — `handle_makeup` is the only
+/// real-`balanceAfter` call site).
 pub async fn maybe_min_alert(env: &Env, bridge: &crate::bridge::Bridge, balance: f64, min: f64) {
+    // Recovery: re-arm — clear the flag so the next drop under the floor alerts again.
     if balance >= min {
+        if bridge.get(crate::bridge::keys::WALLET_MIN_ALERT).await.ok().flatten().is_some() {
+            let _ = bridge.delete(crate::bridge::keys::WALLET_MIN_ALERT).await;
+        }
         return;
     }
-    // Only alert once until the balance recovers (record cleared on recovery).
+    // Under the floor: alert only if this episode has not alerted yet.
     if bridge.get(crate::bridge::keys::WALLET_MIN_ALERT).await.ok().flatten().is_some() {
         return;
     }
@@ -156,4 +174,60 @@ pub async fn record_tx(
     let subject = wallet_subject(label, amount, note);
     let html = wallet_html(label, amount, note, tx_id, balance_after);
     let _ = crate::email::notify_admin(env, &subject, &html).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // money() — pure formatting: whole dollars stay bare, cents keep two decimals.
+    #[test]
+    fn money_whole_dollar_is_bare() {
+        assert_eq!(money(1234.0), "1234");
+        assert_eq!(money(0.0), "0");
+        assert_eq!(money(20.0), "20");
+    }
+
+    #[test]
+    fn money_cents_keep_two_decimals() {
+        assert_eq!(money(1234.56), "1234.56");
+        assert_eq!(money(19.99), "19.99");
+        assert_eq!(money(0.10), "0.10");
+        assert_eq!(money(-3.5), "-3.50");
+    }
+
+    #[test]
+    fn money_no_third_decimal_ever() {
+        // any output must have at most 2 decimals — the owner email never shows micro-cents
+        for v in [12.345, 0.001, 999.9999, -1.23456] {
+            let s = money(v);
+            let decimals = s.split('.').nth(1).map(|d| d.len()).unwrap_or(0);
+            assert!(decimals <= 2, "money({v}) = {s} has {decimals} decimals");
+        }
+    }
+
+    // tx_label() — verbatim CJ transaction-type map; unknown kinds fall back, never panic.
+    #[test]
+    fn tx_label_known_kinds() {
+        assert_eq!(tx_label(1), "Top-up");
+        assert_eq!(tx_label(2), "Order payment");
+        assert_eq!(tx_label(4), "Order refund");
+        assert_eq!(tx_label(33), "Freight payment");
+        assert_eq!(tx_label(37), "Store sale");
+    }
+
+    #[test]
+    fn tx_label_unknown_kinds_fall_back() {
+        for kind in [0u64, 6, 10, 38, 99, u64::MAX] {
+            assert_eq!(tx_label(kind), "CJ wallet transaction");
+        }
+    }
+
+    // min_floor() cannot be unit-tested here (needs Env) — the default is pinned by the model:
+    // tools/model-wallet-alert.mjs assumes min = 20.
+    #[test]
+    fn wallet_subject_shape() {
+        assert_eq!(wallet_subject("Top-up", 50.0, "bybit"), "[Laclarc] CJ Wallet Top-up: $50 (bybit)");
+        assert_eq!(wallet_subject("Order refund", 12.5, ""), "[Laclarc] CJ Wallet Order refund: $12.50 ()");
+    }
 }
