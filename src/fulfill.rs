@@ -461,3 +461,53 @@ async fn confirm_email(env: &Env, order: &Value, order_id: i64, cj: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // parse_items — the preconditions of the CJ booking: non-empty vid, 1..=999 qty.
+    // Everything else is dropped, never panics, and never sends a bad item to CJ.
+    #[test]
+    fn parses_a_plain_json_string() {
+        let items = parse_items(Some(&json!("[{\"vid\":\"v1\",\"quantity\":2},{\"vid\":\"v2\",\"quantity\":1}]")));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["vid"], "v1");
+        assert_eq!(items[0]["quantity"], 2);
+    }
+
+    #[test]
+    fn accepts_a_direct_array_value() {
+        let items = parse_items(Some(&json!([{"vid":"a","quantity":1}])));
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn drops_empty_vids_and_bad_quantities() {
+        let raw = json!([
+            {"vid":"","quantity":1},        // empty vid → dropped
+            {"vid":"ok","quantity":0},      // zero → dropped
+            {"vid":"ok","quantity":-3},     // negative → dropped
+            {"vid":"ok","quantity":1000},   // past the limit → dropped
+            {"vid":"ok","quantity":999},    // boundary → kept
+            {"vid":"ok"},                   // missing qty → dropped
+            {"quantity":1},                 // missing vid → dropped
+            {"vid":"ok","quantity":1.5}     // non-integer → dropped (as_i64 fails → 0)
+        ]);
+        let items = parse_items(Some(&raw));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["vid"], "ok");
+        assert_eq!(items[0]["quantity"], 999);
+    }
+
+    #[test]
+    fn junk_inputs_yield_an_empty_booking_never_a_panic() {
+        assert!(parse_items(None).is_empty());
+        assert!(parse_items(Some(&Value::Null)).is_empty());
+        assert!(parse_items(Some(&json!("not json"))).is_empty()); // malformed string → Null → empty
+        assert!(parse_items(Some(&json!(42))).is_empty());
+        assert!(parse_items(Some(&json!(""))).is_empty());
+        assert!(parse_items(Some(&json!("[{\"vid\":\"v\"}]"))).is_empty()); // qty missing → dropped
+    }
+}

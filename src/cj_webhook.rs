@@ -420,6 +420,10 @@ async fn handle_makeup(env: &Env, bridge: &bridge::Bridge, params: &Value) -> Re
     }
 
     crate::wallet::record_tx(env, bridge, 33, amount, balance_after, &bill_id, &reason).await; // 33 = Freight payment
+    // Wallet floor — the makeup webhook is the only event that carries a real
+    // `balanceAfter` from CJ, so it is the alert's one honest call site
+    // (reconcile's ledger row carries a 0.0 placeholder and must not alert).
+    crate::wallet::maybe_min_alert(env, bridge, balance_after, crate::wallet::min_floor(env)).await;
     let html = crate::wallet::makeup_html(&state, &original, &bill_id, amount, &reason, &bill_id);
     let subject = crate::wallet::makeup_subject(&state, amount, &reason);
     let _ = crate::email::notify_admin(env, &subject, &html).await;
